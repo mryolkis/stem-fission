@@ -13,6 +13,34 @@ fn published_models() -> Result<()> {
             ..Default::default()
         };
         let mut separator = Separator::new(&options, &mut |_| Ok(()))?;
+        if model == Model::Small {
+            // Cancel after a finalized span has already reached the temporary
+            // WAVs. The same handle must remain usable for the golden cases.
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("stream.wav");
+            let out = dir.path().join("stems");
+            let mut wav = hound::WavWriter::create(
+                &path,
+                hound::WavSpec {
+                    channels: 1,
+                    sample_rate: 48000,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )?;
+            for i in 0..1_536_321 {
+                wav.write_sample((i % 1024) as i16)?;
+            }
+            wav.finalize()?;
+            let stopped = separator.process_file(&path, &out, &mut |event| {
+                if matches!(event, Progress::Chunk { done: 3, .. }) {
+                    anyhow::bail!("stop during write")
+                }
+                Ok(())
+            });
+            assert_eq!(stopped.unwrap_err().to_string(), "stop during write");
+            assert_eq!(std::fs::read_dir(out)?.count(), 0);
+        }
         // The short clip exercises resampling and the encoder's fallback.
         // A full window exercises the fused encoder and a partial second
         // window on the same handle for both separation models.

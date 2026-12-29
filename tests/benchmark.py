@@ -51,12 +51,12 @@ def measure(run, repeats, model, expected=None):
     return expected, median(times[1:])
 
 
-def compare(args, dll, x, model, stem):
+def compare(args, dll, x, model, stem, rate=44100):
     reference = StemSeparator.from_pretrained(
         model, stems=[stem] if stem else None, quality=args.quality, device="cuda:0"
     )
     waveform = x.T
-    expected, py = measure(lambda: reference.separate(waveform, 44100), args.runs, model)
+    expected, py = measure(lambda: reference.separate(waveform, rate), args.runs, model)
     del reference
     torch.cuda.empty_cache()
 
@@ -69,7 +69,7 @@ def compare(args, dll, x, model, stem):
             raise AssertionError(f"Stems differ: {names} vs {list(expected)}")
         y = torch.empty((len(names), len(x), 2), dtype=torch.float32)
         views = {name: track.T for name, track in zip(names, y)}
-        params = (handle, x.data_ptr(), len(x), 2, 44100, y.data_ptr(), y.numel(), None, None)
+        params = (handle, x.data_ptr(), len(x), 2, rate, y.data_ptr(), y.numel(), None, None)
 
         def separate():
             if dll.sf_separate(*params):
@@ -79,7 +79,8 @@ def compare(args, dll, x, model, stem):
         _, rust = measure(separate, args.runs, model, expected)
         print(
             f"{model} {args.quality} {stem or 'all'}: {len(names)} identical outputs, "
-            f"PyTorch {py:.4f} s, Rust {rust:.4f} s, {py/rust:.2f}x faster, {8/rust:.2f}x real-time",
+            f"PyTorch {py:.4f} s, Rust {rust:.4f} s, {py/rust:.2f}x faster, "
+            f"{len(x)/rate/rust:.2f}x real-time",
             flush=True,
         )
     finally:
@@ -92,6 +93,10 @@ if __name__ == "__main__":
     parser.add_argument("--dll", type=Path, default=Path("target/release/stem_fission_core.dll"))
     parser.add_argument("--quality", choices=("medium", "high", "highest"), default="medium")
     parser.add_argument("--runs", type=int, default=9, help="timed runs after one warm-up")
+    parser.add_argument(
+        "--stream", action="store_true",
+        help="benchmark 95 s Small inputs at 48 and 192 kHz, including resampling",
+    )
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
@@ -101,13 +106,29 @@ if __name__ == "__main__":
 
     if not Path(stem_fission.__file__).resolve().is_relative_to(args.upstream.resolve()):
         raise RuntimeError("The reference package is outside the requested checkout")
+    dll = bindings(args.dll)
+    if args.stream:
+        import numpy as np
+
+        for rate in (48000, 192000):
+            # Leave a partial hop and a partial resampling period at the end.
+            frames = 95 * rate + 11
+            rng = np.random.default_rng(rate + frames)
+            pcm = rng.standard_normal((frames, 2)).astype(np.float32)
+            pcm *= np.float32(0.0625)
+            print(
+                torch.__version__, torch.cuda.get_device_name(), rate, frames,
+                hashlib.sha256(pcm).hexdigest(), flush=True,
+            )
+            compare(args, dll, torch.from_numpy(pcm), "v1-Small", None, rate)
+        sys.exit(0)
+
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "bench.f32"
         subprocess.run(["target/release/examples/bench.exe", "--write-pcm", path], check=True)
         raw = bytearray(path.read_bytes())
     print(torch.__version__, torch.cuda.get_device_name(), hashlib.sha256(raw).hexdigest(), flush=True)
     x = torch.frombuffer(raw, dtype=torch.float32).reshape(8 * 44100, 2)
-    dll = bindings(args.dll)
     compare(args, dll, x, "v1-Small", None)
     compare(args, dll, x, "v1-Large", "vocals")
     compare(args, dll, x, "dereverb-v1-Large", None)

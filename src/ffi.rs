@@ -146,16 +146,41 @@ pub unsafe extern "C" fn sf_separate(
         } else {
             input.as_chunks::<2>().0
         };
-        let tracks = sep.separate(pcm, sample_rate, &mut progress(callback, user))?;
-        for (i, (_, track)) in tracks.into_iter().enumerate() {
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    track.as_flattened().as_ptr(),
-                    output.add(i * 2 * frames),
-                    2 * frames,
-                )
-            };
-        }
+        // A callback can cancel or inspect the output. In that case do
+        // not borrow or publish any of it until the last callback returns.
+        let tracks = callback
+            .map(|cb| sep.separate(pcm, sample_rate, &mut progress(Some(cb), user)))
+            .transpose()?;
+        // The caller supplies writable, possibly uninitialized storage,
+        // disjoint from the input. Each stem owns exactly 'frames' pairs.
+        let dst = unsafe {
+            slice::from_raw_parts_mut(
+                output.cast::<std::mem::MaybeUninit<crate::Frame>>(),
+                required / 2,
+            )
+        };
+        let Some(tracks) = tracks else {
+            // Write the previous span while the GPU encodes the next one.
+            sep.infer(pcm, sample_rate, &mut |_| Ok(()), |i, span, track| {
+                let base = i * frames;
+                dst[base + span.start..base + span.end].write_copy_of_slice(&track[..span.len()]);
+                Ok(())
+            })?;
+            return Ok(0);
+        };
+        let parallel = frames >= 1 << 20 && tracks.len() > 1;
+        std::thread::scope(|scope| {
+            for ((_, track), out) in tracks.into_iter().zip(dst.chunks_exact_mut(frames)) {
+                let mut copy = move || {
+                    out.write_copy_of_slice(&track);
+                };
+                if parallel {
+                    scope.spawn(copy);
+                } else {
+                    copy();
+                }
+            }
+        });
         Ok(0)
     })
 }

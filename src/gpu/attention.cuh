@@ -29,7 +29,7 @@ KERNEL pack_attention_bias(const B *src, B2 *dest, int keys, int pairs) {
     dest[i] = __halves2bfloat162(col < keys ? src[base] : pad, col + 1 < keys ? src[base + 1] : pad);
 }
 
-template <int D, bool SPECTRAL>
+template <int D, bool SPECTRAL, bool Values = false>
 __device__ __forceinline__ void stage(B *shared, const B *src, int begin, int len, int step) {
     constexpr int K = D == 80 ? 128 : 64;
     constexpr int P = (D + 15) / 16 * 16;
@@ -39,10 +39,12 @@ __device__ __forceinline__ void stage(B *shared, const B *src, int begin, int le
         int valid = (row + begin < len && col < D) ? 16 : 0;
         int idx = (row + begin) * step + col;
         int dest = offset<P>(row, col);
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(smem(shared + dest)),
-                     "l"(src + idx), "r"(valid));
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(smem(shared + K * P + dest)),
-                     "l"(src + idx + (SPECTRAL ? D : len * D)), "r"(valid));
+        if constexpr (!Values)
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(smem(shared + dest)),
+                         "l"(src + idx), "r"(valid));
+        if constexpr (Values || D != 80)
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(smem(shared + K * P + dest)),
+                         "l"(src + idx + (SPECTRAL ? D : len * D)), "r"(valid));
     }
     asm volatile("cp.async.commit_group;");
 }
@@ -58,7 +60,9 @@ __device__ __forceinline__ void attention(const B *q, const B *kv, const B *bias
     constexpr int Q = SPECTRAL ? 128 : 64;
     const int blocks = (nq + Q - 1) / Q, bh = blockIdx.x / blocks, h = bh % heads, batch = bh / heads;
     const int r0 = (blockIdx.x % blocks) * Q + (threadIdx.x / 32) * 16 + group;
-    q += SPECTRAL ? h * nq * D : bh * 3 * nq * D;
+    // The final time axis can request just a slice of the queries.
+    // Its Q, K and V planes still have the full key length.
+    q += SPECTRAL ? h * nq * D : bh * 3 * nk * D;
     kv += SPECTRAL ? (batch * nk * heads + h) * 2 * D : (bh * 3 + 1) * nk * D;
     const int step = SPECTRAL ? heads * 2 * D : D;
     stage<D, SPECTRAL>(tiles[0], kv, 0, nk, step);
@@ -80,7 +84,11 @@ __device__ __forceinline__ void attention(const B *q, const B *kv, const B *bias
         // While MMA consumes one tile, asynchronously fill the other.
         int buffer = D == 80 ? 0 : (base / K) & 1;
         const B *tile = tiles[buffer];
-        if (D != 80 && base + K < nk)
+        // The 128-key audio tile occupies 40 KiB. Load V while computing
+        // QK, then prefetch the next K while using V, in the same buffer.
+        if constexpr (D == 80)
+            stage<D, SPECTRAL, true>(tiles[0], kv, base, nk, step);
+        else if (base + K < nk)
             stage<D, SPECTRAL>(tiles[1 - buffer], kv, base + K, nk, step);
         // Whole query warps in a partial tile can skip the math. All
         // warps still take part in the next asynchronous load and barrier.
@@ -96,9 +104,27 @@ __device__ __forceinline__ void attention(const B *q, const B *kv, const B *bias
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                              : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3])
                              : "r"(smem(tile + idx)));
-                mma(s[j], a[k], b);
-                mma(s[j + 1], a[k], b + 2);
+                if (D == 24 && k == 1) {
+                    // The last eight channels fill exactly one k8 MMA.
+#pragma unroll
+                    for (int l = 0; l < 2; l++) {
+                        auto &c = s[j + l];
+                        asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.bf16.bf16.f32 "
+                                     "{%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};"
+                                     : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                                     : "r"(a[k][0]), "r"(a[k][1]), "r"(b[2 * l]));
+                    }
+                } else {
+                    mma(s[j], a[k], b);
+                    mma(s[j + 1], a[k], b + 2);
+                }
             }
+        }
+        if constexpr (D == 80) {
+            asm volatile("cp.async.wait_group 0;");
+            __syncthreads();
+            if (base + K < nk)
+                stage<D, SPECTRAL>(tiles[0], kv, base + K, nk, step);
         }
         // Only the last tile can contain missing keys. Give them
         // zero probability before applying the positive log2 scale.
@@ -187,12 +213,9 @@ __device__ __forceinline__ void attention(const B *q, const B *kv, const B *bias
                              : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3])
                              : "r"(smem(tile + K * P + idx)));
                 mma(acc[k], prob, b);
-                mma(acc[k + 1], prob, b + 2);
+                if (k + 1 < D / 8)
+                    mma(acc[k + 1], prob, b + 2);
             }
-        }
-        if (D == 80 && base + K < nk) {
-            __syncthreads();
-            stage<D, SPECTRAL>(tiles[0], kv, base + K, nk, step);
         }
     }
 #pragma unroll
@@ -214,7 +237,7 @@ __device__ __forceinline__ void attention(const B *q, const B *kv, const B *bias
             B2 value = __floats2bfloat162_rn(acc[k][row * 2] * z, acc[k][row * 2 + 1] * z);
             if constexpr (GATED) {
                 if (have_gain) {
-                    auto v = *reinterpret_cast<const B2 *>(kv + (nk + r) * D + col);
+                    auto v = *reinterpret_cast<const B2 *>(q + (2 * nk + r) * D + col);
                     value = __hadd2(value, __hmul2(scale, v));
                 }
                 value = __hmul2(value, g);

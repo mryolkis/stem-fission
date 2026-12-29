@@ -86,6 +86,33 @@ impl Op {
 }
 
 impl Blas {
+    pub(super) fn preload() -> Result<()> {
+        use cudaDataType::{CUDA_R_16BF, CUDA_R_32F};
+        let handle = lt::create_handle()?;
+        // One algorithm ID suffices to load each type's kernel table.
+        // No matrices, workspace or heuristic choices are needed here.
+        unsafe {
+            for ty in [CUDA_R_32F, CUDA_R_16BF] {
+                let mut id = 0;
+                let mut count = 0;
+                cublasLtMatmulAlgoGetIds(
+                    handle,
+                    cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                    CUDA_R_32F,
+                    ty,
+                    ty,
+                    ty,
+                    ty,
+                    1,
+                    &mut id,
+                    &mut count,
+                );
+            }
+            lt::destroy_handle(handle)?;
+        }
+        Ok(())
+    }
+
     pub fn new(stream: &Arc<CudaStream>) -> Result<Self> {
         let work = unsafe { stream.alloc(MEL_WORKSPACE)? };
         let handle = lt::create_handle()?;

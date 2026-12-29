@@ -14,6 +14,10 @@ use symphonia::core::{
 };
 
 pub fn decode(path: &Path) -> Result<(Track, u32)> {
+    read_track(path).with_context(|| format!("Reading {}", path.display()))
+}
+
+fn read_track(path: &Path) -> Result<(Track, u32)> {
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
         hint.with_extension(ext);
@@ -40,7 +44,9 @@ pub fn decode(path: &Path) -> Result<(Track, u32)> {
     let params = track.codec_params.clone();
     let mut decoder =
         symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
-    let mut pcm = Vec::new();
+    // Avoid repeatedly copying the decoded song. Limit the initial
+    // reservation from untrusted container metadata to 128 MiB.
+    let mut pcm = Vec::with_capacity(params.n_frames.unwrap_or(0).min(1 << 24) as usize);
     let mut rate = 0;
     loop {
         let packet = match format.next_packet() {
@@ -63,12 +69,11 @@ pub fn decode(path: &Path) -> Result<(Track, u32)> {
         rate = spec.rate;
         let mut buffer = SampleBuffer::<f32>::new(audio.capacity() as u64, spec);
         buffer.copy_interleaved_ref(audio);
-        pcm.extend(
-            buffer
-                .samples()
-                .chunks_exact(channels)
-                .map(|p| [p[0], p[channels - 1]]),
-        );
+        if channels == 2 {
+            pcm.extend_from_slice(buffer.samples().as_chunks::<2>().0);
+        } else {
+            pcm.extend(buffer.samples().iter().map(|&v| [v, v]));
+        }
     }
     ensure!(!pcm.is_empty(), "Empty audio");
     // Symphonia 0.5 decodes the AAC priming and final partial packet in
@@ -143,15 +148,15 @@ fn aac_start(path: &Path, track: u32) -> Option<u64> {
     }
 }
 
-pub fn save(path: &Path, track: &[Frame], rate: u32) -> Result<()> {
+pub fn start_wav(dir: &Path, count: usize, rate: u32) -> Result<tempfile::NamedTempFile> {
     ensure!(
-        track.len() < ((u32::MAX as usize - 128) / 8),
+        count < ((u32::MAX as usize - 128) / 8),
         "Track exceeds WAV size limit"
     );
-    let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
     // Same RIFF layout as stem_fission.audio.save_wav, including the
     // zero-length format extension and the fact chunk for IEEE float.
-    let frames = track.len() as u32;
+    let frames = count as u32;
     let bytes = frames * 8;
     let mut header = Vec::with_capacity(58);
     header.extend(b"RIFF");
@@ -175,13 +180,15 @@ pub fn save(path: &Path, track: &[Frame], rate: u32) -> Result<()> {
     header.extend(b"data");
     header.extend(bytes.to_le_bytes());
     temp.write_all(&header)?;
+    Ok(temp)
+}
+
+pub fn write_frames(temp: &mut tempfile::NamedTempFile, track: &[Frame]) -> Result<()> {
     #[cfg(target_endian = "little")]
     temp.write_all(bytemuck::cast_slice(track))?;
     #[cfg(target_endian = "big")]
     for sample in track.as_flattened() {
         temp.write_all(&sample.to_le_bytes())?;
     }
-    temp.persist_noclobber(path)
-        .with_context(|| format!("Writing {}", path.display()))?;
     Ok(())
 }

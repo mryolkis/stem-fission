@@ -117,7 +117,16 @@ __device__ __forceinline__ Quad rms(Quad x, Quad w, int d, float eps, bool activ
     return y;
 }
 
-KERNEL layer_norm(const B *input, const B *weight, const B *bias, B *output, int d) {
+__device__ __forceinline__ Quad add4(Quad a, Quad b) {
+#pragma unroll
+    for (int j = 0; j < 4; j++)
+        a.b[j] = __hadd(a.b[j], b.b[j]);
+    return a;
+}
+
+// Keep the rounded residual for pooling and the next skip connection.
+// The projection buffer can then hold the normalized input.
+KERNEL layer_norm(B *input, const B *weight, const B *bias, B *output, int d, int add) {
     int c = threadIdx.x * 4, i = blockIdx.x * d + c;
     float v[12];
     int n = (c + 1024 < d) ? 12 : 8;
@@ -125,6 +134,10 @@ KERNEL layer_norm(const B *input, const B *weight, const B *bias, B *output, int
     for (int p = 0; p < 3; p++) {
         if (p * 4 < n) {
             Quad x = get4(input + i + p * 512);
+            if (add) {
+                x = add4(x, get4(output + i + p * 512));
+                put4(input + i + p * 512, x);
+            }
 #pragma unroll
             for (int j = 0; j < 4; j++)
                 v[p * 4 + j] = f(x.b[j]);
@@ -143,42 +156,79 @@ KERNEL layer_norm(const B *input, const B *weight, const B *bias, B *output, int
     }
 }
 
-__device__ __forceinline__ Quad add4(Quad a, Quad b) {
-#pragma unroll
-    for (int j = 0; j < 4; j++)
-        a.b[j] = __hadd(a.b[j], b.b[j]);
-    return a;
-}
-
-// Condition the rounded residual before the following attention norm.
-__device__ __forceinline__ void condition_axis(Quad y, B *x, B *out, const B *condition, const B *next, int d,
-                                               int bands, int valid, bool prepare, int start = 0) {
-    int c = threadIdx.x * 4, i = blockIdx.x * d + c, t = (blockIdx.x + start) / bands;
-    if (t < valid)
-        y = add4(y, get4(condition + t * d + c));
-    put4(x + i, y);
-    if (prepare) {
-        __syncthreads(); // rms() reuses the shared partial sums.
-        put4(out + i, rms(y, get4(next + c), d, 1e-24f, false));
-    }
-}
-
-KERNEL start_axis(B *x, B *out, const B *bias, const B *weight, const B *condition, const B *embed,
-                  const B *next, int d, int bands, int valid, int pass) {
+KERNEL start_axis(const B *input, const B *cache, B *save, B *x, B *out, const B *bias, const B *weight,
+                  const B *condition, const B *embed, const B *next, int d, int bands, int valid, int pass,
+                  int reused, int count, int first, int end) {
     int c = threadIdx.x * 4, i = blockIdx.x * d + c;
-    Quad a = add4(get4(x + i), get4(bias + c));
+    // Keep the five left boundary frames. Two additional rows on the
+    // compressed grid are conv_out guards. The last zero-padded frame
+    // has its own right edge and cannot use the constant interior.
+    int t = blockIdx.x / bands, width = bands * d;
+    Quad v;
+    if (count == 801) {
+        v = get4(x + i);
+    } else if (t >= 5 && t < 5 + reused) {
+        v = get4(cache + i - 5 * width);
+    } else {
+        int src = t < 5 || !reused ? t : t - (reused - 2);
+        src = t == 800 ? count - 1 : min(src, count - 2);
+        v = get4(input + (i + (src - t) * width));
+    }
+    if (t >= first && t < end)
+        put4(save + (i - first * width), v);
+    Quad a = add4(v, get4(bias + c));
     Quad y = rms(a, get4(weight + c), d, 1e-6f, false);
     if (pass >= 0)
         y = add4(y, get4(embed + pass * d + c));
-    condition_axis(y, x, out, condition, next, d, bands, valid, true);
+    if (t < valid)
+        y = add4(y, get4(condition + t * d + c));
+    put4(x + i, y);
+    __syncthreads(); // rms() reuses the shared partial sums.
+    put4(out + i, rms(y, get4(next + c), d, 1e-24f, false));
+}
+
+// A warp keeps the whole residual in registers across both norms.
+// Load the conditioning vector and next scale before the first reduction.
+template <int D>
+__device__ __forceinline__ void finish(B *x, B *delta, const B *weight, const B *condition, const B *next,
+                                      int prepare, int valid, int start) {
+    constexpr int groups = D / 128, bands = D == 384 ? 128 : 256;
+    int row = blockIdx.x * 4 + threadIdx.x / 32, t = (row + start) / bands;
+    Quad v[groups], w[groups], cond[groups], scale[groups];
+#pragma unroll
+    for (int j = 0; j < groups; j++) {
+        int c = j * 128 + threadIdx.x % 32 * 4, i = row * D + c;
+        v[j] = add4(get4(x + i), get4(delta + i));
+        w[j] = get4(weight + c);
+        if (t < valid)
+            cond[j] = get4(condition + t * D + c);
+        if (prepare)
+            scale[j] = get4(next + c);
+    }
+#pragma unroll
+    for (int phase = 0; phase < 2; phase++) {
+        float inv = warp_rms<D>(v, 1e-24f);
+#pragma unroll
+        for (int j = 0; j < groups; j++) {
+            Quad s = phase ? scale[j] : w[j];
+#pragma unroll
+            for (int l = 0; l < 4; l++)
+                v[j].b[l] = f(v[j].b[l]) * inv * f(s.b[l]);
+            if (!phase && t < valid)
+                v[j] = add4(v[j], cond[j]);
+            put4((phase ? delta : x) + row * D + j * 128 + threadIdx.x % 32 * 4, v[j]);
+        }
+        if (!prepare)
+            break;
+    }
 }
 
 KERNEL finish_axis(B *x, B *delta, const B *weight, const B *condition, const B *next, int d, int prepare,
-                   int bands, int valid, int start) {
-    int c = threadIdx.x * 4, i = blockIdx.x * d + c;
-    Quad a = add4(get4(x + i), get4(delta + i));
-    Quad y = rms(a, get4(weight + c), d, 1e-24f, false);
-    condition_axis(y, x, delta, condition, next, d, bands, valid, prepare, start);
+                   int valid, int start) {
+    if (d == 384)
+        finish<384>(x, delta, weight, condition, next, prepare, valid, start);
+    else
+        finish<512>(x, delta, weight, condition, next, prepare, valid, start);
 }
 
 __device__ __forceinline__ float linspace(float lo, float hi, int i, int n) {
@@ -283,12 +333,6 @@ KERNEL gelu(uint4 *x, const B *__restrict__ table, int n) {
             out.b[j] = table[in.u[j]];
         x[i] = out.v;
     }
-}
-
-KERNEL add_residual(B2 *x, const B2 *y, int n) {
-    INDEX;
-    if (i < n)
-        x[i] = __hadd2(x[i], y[i]);
 }
 
 // Transpose contiguous NCHW convolution output into row-major tokens.
@@ -417,20 +461,6 @@ KERNEL downsample(const B *x, const B *w, const B *bias, B *out, int frames) {
     time_filter<5, 2>(x, w, bias, nullptr, out, frames);
 }
 
-// A transposed convolution result makes PyTorch round the projection
-// and its bias separately. Preserve both before the two normalizations.
-KERNEL down_norm(B *x, B *out, const B *bias, const B *weight, const B *next) {
-    int c = threadIdx.x * 4, i = blockIdx.x * 384 + c;
-    Quad a = get4(x + i), b = get4(bias + c);
-#pragma unroll
-    for (int j = 0; j < 4; j++)
-        a.b[j] = __hadd(a.b[j], b.b[j]);
-    a = rms(a, get4(weight + c), 384, 1e-24f, true);
-    put4(x + i, a);
-    __syncthreads();
-    put4(out + i, rms(a, get4(next + c), 384, 1e-24f, false));
-}
-
 KERNEL adapter_conv(const B2 *x, const B *w, const B *bias, B2 *out, int frames, int d) {
     constexpr int k = 3;
     INDEX;
@@ -454,24 +484,6 @@ KERNEL adapter_conv(const B2 *x, const B *w, const B *bias, B2 *out, int frames,
         }
     }
     out[i] = __floats2bfloat162_rn(a, b);
-}
-KERNEL upsample(const B *x, B *skip, B *out, const B *weight, int frames) {
-    int c = threadIdx.x * 4, i = blockIdx.x * 384 + c;
-    int t = blockIdx.x / 128;
-    constexpr int step = 128 * 384;
-    int p = t / 2 * step + i % step;
-    Quad a = get4(x + p), s = get4(skip + i);
-    if (t % 2 && t / 2 + 1 < frames) {
-        Quad b = get4(x + p + step);
-#pragma unroll
-        for (int j = 0; j < 4; j++)
-            a.b[j] = __hmul(__hadd(a.b[j], b.b[j]), B(.5f));
-    }
-#pragma unroll
-    for (int j = 0; j < 4; j++)
-        s.b[j] = __hadd(s.b[j], a.b[j]);
-    put4(skip + i, s);
-    put4(out + i, rms(s, get4(weight + c), 384, 1e-24f, false));
 }
 
 // Cephes I0 coefficients (see LICENSE_Cephes). Evaluate in float and in the
@@ -690,13 +702,15 @@ template <int D> __device__ __forceinline__ void spectral_rms(float (&x)[D / 32]
 template <int D, int C>
 __device__ __forceinline__ void spectrum_input(const B *__restrict__ x, const B *__restrict__ w,
                                                const B *__restrict__ bias, const B *__restrict__ scale,
-                                               const B *__restrict__ scale2, B *__restrict__ out) {
+                                               const B *__restrict__ scale2, B *__restrict__ out, int reused) {
     constexpr int H = 801, W = 1025, warps = 8, G = 10, L = 4, S = D / 32, P = warps * G,
                   tiles = (W + P - 1) / P;
     __shared__ float strip[L * 3][P + 2];
     __shared__ __align__(16) float weights[L * 9][D];
     int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
-    int t = blockIdx.x / tiles, base = blockIdx.x % tiles * P;
+    int frame = blockIdx.x / tiles, base = blockIdx.x % tiles * P;
+    // Keep an extra frame at both ends of the gap for conv_out.
+    int t = frame < 6 ? frame : frame + reused;
     float y[G][S] = {};
     for (int c = 0; c < C; c += L) {
         if (c)
@@ -743,7 +757,7 @@ __device__ __forceinline__ void spectrum_input(const B *__restrict__ x, const B 
         spectral_rms<D>(y[i], e);
         int pos = base + warp * G + i;
         if (pos < W) {
-            B *dst = out + (t * W + pos) * D;
+            B *dst = out + (frame * W + pos) * D;
             *reinterpret_cast<uint2 *>(dst + lane * 4) =
                 make_uint2(pack(y[i][0], y[i][1]), pack(y[i][2], y[i][3]));
             if constexpr (D == 192)
@@ -753,14 +767,14 @@ __device__ __forceinline__ void spectrum_input(const B *__restrict__ x, const B 
     }
 }
 
-KERNEL spectrum_small(const B *x, const B *w, const B *b, const B *a, const B *e, B *out) {
-    spectrum_input<128, 4>(x, w, b, a, e, out);
+KERNEL spectrum_small(const B *x, const B *w, const B *b, const B *a, const B *e, B *out, int reused) {
+    spectrum_input<128, 4>(x, w, b, a, e, out, reused);
 }
-KERNEL spectrum_large(const B *x, const B *w, const B *b, const B *a, const B *e, B *out) {
-    spectrum_input<192, 8>(x, w, b, a, e, out);
+KERNEL spectrum_large(const B *x, const B *w, const B *b, const B *a, const B *e, B *out, int reused) {
+    spectrum_input<192, 8>(x, w, b, a, e, out, reused);
 }
-KERNEL spectrum_dereverb(const B *x, const B *w, const B *b, const B *a, const B *e, B *out) {
-    spectrum_input<192, 4>(x, w, b, a, e, out);
+KERNEL spectrum_dereverb(const B *x, const B *w, const B *b, const B *a, const B *e, B *out, int reused) {
+    spectrum_input<192, 4>(x, w, b, a, e, out, reused);
 }
 
 // A 128-bin strip stages one input row and its two neighbours in
@@ -772,7 +786,7 @@ __device__ __forceinline__ void mask_stage(B *tile, const B *x, const B *w, int 
 #pragma unroll
     for (int r = t / 4; r < 130; r += 32) {
         int f = bin + r - 1;
-        int valid = unsigned(y) < 801 && unsigned(f) < 1025 ? 16 : 0;
+        int valid = unsigned(y) < gridDim.x / 9 && unsigned(f) < 1025 ? 16 : 0;
         auto src = x + (y * 1025 + f) * D + k / 3 * 32 + col;
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(smem(tile + offset<32>(r, col))),
                      "l"(src), "r"(valid));

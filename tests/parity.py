@@ -98,6 +98,40 @@ def fixtures(root, sweep):
         for model in MODELS:
             yield model, "medium", [], edges
 
+        # A reusable span must cover both 3x3 convolutions. Cross the
+        # first usable overlap and exercise windows with two cached edges.
+        boundary = 176400 + 9 * 441 + 1024
+        overlap = [noise(f"overlap{n}", n) for n in (boundary - 1, boundary)]
+        yield "v1-Small", "medium", [], overlap
+        yield "v1-Small", "highest", [], ["x176400", "x529200"]
+        # Dereverb aligns the final window to the end of the recording.
+        # Only a shift on the 441-sample STFT grid can reuse prior frames.
+        hops = [noise(f"hop{n}", 352800 + n) for n in (440, 441, 442, 176400 + 441)]
+        yield "dereverb-v1-Large", "medium", [], hops
+        # Later refinement passes can extend the nonzero part of a chunk.
+        yield "v1-Large", "highest", ["vocals"], ["x1", "x176400", "x352801"]
+        # Cross multiple streamed FIR boundaries and end off the hop grid.
+        streamed = noise("stream48", 1_536_321, 48000)
+        yield "v1-Small", "medium", [], [streamed]
+        yield "dereverb-v1-Large", "medium", ["reverb"], [streamed]
+        # A CPU input filter paired with a cuDNN output filter. Dereverb's
+        # penultimate window emits less than a full resampling period.
+        yield "v1-Small", "medium", ["other", "vocals"], [noise("stream192", 6_144_321, 192000)]
+        yield "dereverb-v1-Large", "medium", [], [noise("stream96", 3_072_003, 96000)]
+        # A silent window can still receive a nonzero overlap from its
+        # neighbour. Exercise both transitions and the spectral cache.
+        pause = torch.zeros(2, 20 * 44100 + 1)
+        pause[:, :44100] = torch.randn(2, 44100, generator=rng) * 0.07
+        pause[:, -44100:] = pause[:, :44100].flip(-1)
+        save_wav(root / "pause.wav", pause, 44100)
+        yield "v1-Small", "medium", ["other", "vocals"], ["pause"]
+        # A mask cannot create energy in a silent spectrum. The three
+        # refinement passes may still reach beyond both edges of an impulse.
+        isolated = torch.zeros(2, 352800)
+        isolated[0, 256 * 441 - 1024] = -0.25
+        save_wav(root / "isolated.wav", isolated, 44100)
+        yield "v1-Large", "high", ["vocals"], ["isolated"]
+
 
 def check_wav(expected, actual):
     a, b = expected.read_bytes(), actual.read_bytes()

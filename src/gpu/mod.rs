@@ -8,7 +8,10 @@ use cudarc::{
         CudaFft,
         sys::{cufftType::*, float2},
     },
-    driver::{CudaContext, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg},
+    driver::{
+        CudaContext, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut, LaunchConfig,
+        PushKernelArg,
+    },
     nvrtc::Ptx,
 };
 use half::bf16 as B;
@@ -58,6 +61,7 @@ pub(crate) struct Gpu {
     blas: Blas,
     dnn: Dnn,
     gelu: Tensor,
+    axis_rotary: Pcm,
     mel: CudaFft,
     analysis: CudaFft,
     synthesis: CudaFft,
@@ -103,6 +107,21 @@ impl Gpu {
                 Some(gpu) => gpu,
                 None => Self::init(opt, report)?,
             };
+            // Both libraries load their engines lazily. Let the CPU do
+            // this during uploads, using independent handles. These queries
+            // run no kernels and real plans are still selected at first use.
+            let stream = gpu.stream.clone();
+            scope.spawn(move || {
+                if stream.context().bind_to_thread().is_ok() {
+                    let _ = Dnn::preload(&stream);
+                }
+            });
+            let ctx = gpu.stream.context().clone();
+            scope.spawn(move || {
+                if ctx.bind_to_thread().is_ok() {
+                    let _ = Blas::preload();
+                }
+            });
             let mut load = |ck: Checkpoint| -> Result<Weights> {
                 report(ck.progress(false))?;
                 let archive = recv.recv()??;
@@ -119,6 +138,11 @@ impl Gpu {
             }
             gpu.encoder = encoder;
             gpu.separators = separators;
+            // Pinned host buffers need copy events until loading finishes.
+            // Inference uses only this handle's single private stream.
+            unsafe {
+                gpu.stream.context().disable_event_tracking();
+            }
             Ok(gpu)
         })
     }
@@ -164,25 +188,20 @@ impl Gpu {
             ctx.name()?,
             ctx.total_mem()? >> 20
         )))?;
-        // This context owns a single private stream and shares no allocations
-        // with callers. No CUDA event per tensor is necessary.
-        unsafe {
-            ctx.disable_event_tracking();
-        }
         let stream = ctx.new_stream()?;
         let module = ctx.load_module(Ptx::from_binary(
             include_bytes!(concat!(env!("OUT_DIR"), "/fission.fatbin")).to_vec(),
         ))?;
         use cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES;
-        let kernels: &[(&str, usize)] = if opt.model == Model::Small {
-            &[("att_out384", 384), ("conv_out384", 384)]
+        let (kernels, width): (&[&str], _) = if opt.model == Model::Small {
+            (&["att_out384", "conv_out384", "down_norm", "upsample"], 384)
         } else {
-            &[("att_out512", 512)]
+            (&["att_out512"], 512)
         };
-        for &(name, d) in kernels {
+        for &name in kernels {
             module.load_function(name)?.set_attribute(
                 CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                output_smem(d) as i32,
+                output_smem(width) as i32,
             )?;
         }
         let blas = Blas::new(&stream)?;
@@ -200,6 +219,7 @@ impl Gpu {
             filters: unsafe { stream.alloc(128 * 513)? },
             hann: unsafe { stream.alloc(80 * 171)? },
             gelu: unsafe { stream.alloc(65536)? },
+            axis_rotary: unsafe { stream.alloc(FRAMES * 64)? },
             stream,
             module,
             blas,
@@ -212,6 +232,10 @@ impl Gpu {
             model: opt.model,
         };
         launch!(gpu, "make_gelu", 256, 256; &mut gpu.gelu);
+        // Unlike the audio encoder, both separator axes use absolute
+        // positions. Every shorter axis reads a prefix of this table.
+        launch!(gpu, "rotary_table", (FRAMES * 32).div_ceil(256), 256;
+            &mut gpu.axis_rotary, &(FRAMES as i32), &64i32, &0i32);
         launch!(gpu, "mel_bank", 513, 128; &mut gpu.filters);
         launch!(gpu, "sinc_coeff", (80usize * 171).div_ceil(256), 256;
             &mut gpu.hann, &147i32, &80i32, &12i32, &1i32);
@@ -220,10 +244,12 @@ impl Gpu {
 
     fn load(&self, archive: &Archive, report: &mut Report<'_>) -> Result<Weights> {
         let mut weights = Weights::new();
+        let mut staging = HashMap::new();
         archive.read(report, |name, data| {
             let spec = if self.model == Model::Small { 128 } else { 192 };
             let group: usize = match (name, self.model) {
-                ("encoder.conv_out.weight", _) => spec,
+                ("encoder.conv_out.weight", Model::Small) => 32,
+                ("encoder.conv_out.weight", _) => 64,
                 ("decoder.conv_in.weight", Model::Small) => 64,
                 ("decoder.conv_in.weight", _) => 32,
                 _ => 0,
@@ -285,6 +311,19 @@ impl Gpu {
                     }
                 }
                 self.stream.clone_htod(&packed)?
+            } else if data.len() >= 1 << 20 && self.model != Model::Small {
+                // Repeated layer shapes share a pinned buffer. The CPU
+                // fills the next one while PCIe transfers the previous
+                // matrix. Reusing the same buffer waits on its copy event.
+                let slot = staging.entry(data.len()).or_insert_with(|| unsafe {
+                    self.stream.context().alloc_pinned::<B>(data.len()).ok()
+                });
+                if let Some(buf) = slot {
+                    buf.as_mut_slice()?.copy_from_slice(data);
+                    self.stream.clone_htod(&*buf)?
+                } else {
+                    self.stream.clone_htod(data)?
+                }
             } else {
                 self.stream.clone_htod(data)?
             };
@@ -322,9 +361,9 @@ impl Gpu {
         Ok(y)
     }
 
-    // Each CTA produces 64 channels of the linear transform. Gated
-    // projections immediately combine the two halves into 32 outputs.
-    fn activated(&self, w: &Weights, p: &str, x: &Tensor, d: usize) -> Result<Tensor> {
+    // The encoder uses 64 x 128 tiles, the separator 128 x 64. Each
+    // pair of projected channels immediately produces one gated output.
+    fn activated(&self, w: &Weights, p: &str, x: CudaView<'_, B>, d: usize) -> Result<Tensor> {
         let rows = x.len() / d;
         let bias = &w[&format!("{p}.bias")];
         let weights = &w[&format!("{p}.weight")];
@@ -336,16 +375,20 @@ impl Gpu {
             (1280, 10240) => ("encoder_ff1280", 4 * d),
             _ => anyhow::bail!("Unexpected projection shape for {p}"),
         };
-        let grid = rows.div_ceil(128) * (bias.len() / 64);
+        let grid = if d >= 1024 {
+            rows.div_ceil(64) * (bias.len() / 128)
+        } else {
+            rows.div_ceil(128) * (bias.len() / 64)
+        };
         let mut y = self.tensor(rows * output)?;
-        launch!(self, kernel, grid, 128; x, weights, bias, &mut y, &(rows as i32), &self.gelu);
+        launch!(self, kernel, grid, 128; &x, weights, bias, &mut y, &(rows as i32), &self.gelu);
         Ok(y)
     }
 
-    fn rotary(&self, n: usize, d: usize, audio: bool) -> Result<Pcm> {
+    fn audio_rotary(&self, n: usize, d: usize) -> Result<Pcm> {
         let mut table = unsafe { self.stream.alloc(n * d)? };
         launch!(self, "rotary_table", (n * d / 2).div_ceil(256), 256;
-            &mut table, &(n as i32), &(d as i32), &i32::from(audio));
+            &mut table, &(n as i32), &(d as i32), &1i32);
         Ok(table)
     }
 }

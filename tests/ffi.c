@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int cancel(size_t done, size_t total, void *user) {
@@ -10,6 +11,37 @@ static int cancel(size_t done, size_t total, void *user) {
     *(int *)user = 1;
     return 1;
 }
+static int stop_at(size_t done, size_t total, void *user) {
+    assert(total > 3 && done <= total);
+    return done == *(size_t *)user;
+}
+
+static void check_streaming(SfSeparator *h) {
+    enum { frames = 32 * 48000 + 321, count = 4 * frames };
+    float *pcm = calloc(2 * frames, sizeof(float));
+    float *direct = malloc(count * sizeof(float));
+    float *staged = calloc(count, sizeof(float));
+    assert(pcm && direct && staged);
+    for (size_t i = 0; i < frames; i += 127) {
+        pcm[2 * i] = 0.25f;
+        pcm[2 * i + 1] = -0.5f;
+    }
+    // Cancel after a finalized span. The callback path leaves the buffer
+    // untouched and the same handle can process the next recording.
+    size_t stop = 3;
+    assert(sf_separate(h, pcm, frames, 2, 48000, staged, count, stop_at, &stop) == -1);
+    assert(strstr(sf_last_error(), "Cancelled"));
+    for (size_t i = 0; i < count; ++i)
+        assert(staged[i] == 0.f);
+    stop = SIZE_MAX;
+    assert(!sf_separate(h, pcm, frames, 2, 48000, staged, count, stop_at, &stop));
+    assert(!sf_separate(h, pcm, frames, 2, 48000, direct, count, NULL, NULL));
+    assert(!memcmp(staged, direct, count * sizeof(float)));
+    free(staged);
+    free(direct);
+    free(pcm);
+}
+
 int main(void) {
     assert(!sf_create("invalid", NULL, NULL, NULL, 0));
     assert(*sf_last_error());
@@ -38,6 +70,7 @@ int main(void) {
         peak = fmaxf(peak, fabsf(out[i]));
     }
     assert(peak > 0.0f);
+    check_streaming(h);
     sf_destroy(h);
     puts("C ABI OK");
     return 0;

@@ -4,7 +4,7 @@
 
 Separate audio into vocals, drums, bass and other instruments, or remove reverb from an isolated vocal. The GPUI desktop app, command line and C ABI share one native Rust and CUDA implementation of [Meta Stem Fission](https://github.com/facebookresearch/stem-fission/tree/68b464ecb92f6d6b60747e52a46279b77e401db5). Audio stays on your computer. Running the program requires no Python, PyTorch, LibTorch or FFmpeg.
 
-On an RTX 4070, all three models were tested against the original implementation with PyTorch 2.11.0+cu130 at `medium`, `high` and `highest` quality. **All 374 WAV files matched byte for byte** across 124 cases and 112,173,006 float32 values. On an eight-second input the Rust implementation ran 1.79–2.12× faster than PyTorch. See [measurements, test coverage and limitations](BENCHMARK.md).
+On an RTX 4070, all three models were tested against the original implementation with PyTorch 2.11.0+cu130 at `medium`, `high` and `highest` quality. **All 413 WAV files matched byte for byte** across 141 cases and 184,598,056 float32 values. On an eight-second input the Rust implementation ran 1.72–2.51× faster than PyTorch. See [measurements, test coverage and limitations](BENCHMARK.md).
 
 ## Getting started on Windows
 
@@ -18,7 +18,7 @@ Use `Ctrl+O` to add files, `Enter` to start a job or open the finished output, a
 
 ### Requirements and first run
 
-You need an NVIDIA GPU with BF16 support (SM 8.0 or later), a CUDA 13-compatible driver and the Microsoft Visual C++ x64 runtime (`VCRUNTIME140.dll`). Testing used Windows x64, a 12 GiB RTX 4070 and driver 617.14. The executables include compiled CUDA kernels. You only need the CUDA Toolkit to build from source. There is no CPU inference mode.
+You need an NVIDIA GPU with BF16 support (SM 8.0 or later), a CUDA 13-compatible driver and the Microsoft Visual C++ x64 runtime (`VCRUNTIME140.dll`). Testing used Windows x64, a 12 GiB RTX 4070 and driver 617.14. The executables include compiled CUDA kernels. You only need the CUDA Toolkit to build from source. The neural network requires a GPU even when the CPU shares the audio processing.
 
 On the first separation, Windows downloads missing cuBLASLt, cuFFT and cuDNN archives from NVIDIA. An empty cache requires about 961 MB of downloads plus the weights for your model. Once cached, these files work offline. The downloader checks the SHA-256 of every archive. The first model load in each process checks DLL sizes and digests before loading the libraries. The cache is at `%LOCALAPPDATA%\StemFission\cuda-13.0.0-cudnn-9.19.0`.
 
@@ -61,7 +61,13 @@ The CLI defaults to `v1-Large`, `highest` quality and `.\separated\<input name>`
 
 The decoder accepts mono and stereo WAV, FLAC, MP3, Ogg Vorbis and M4A with AAC. Mono is duplicated to stereo. The output is stereo float32 WAV with the sample rate and frame count of the decoded input. Samples above 0 dBFS are preserved. For ordinary M4A files with a single edit offset, the decoder accounts for encoder delay and a partial final packet. Complex MP4 edit lists are unsupported. For bitwise comparisons, use identical PCM or WAV input. Different MP3, AAC and Vorbis decoders may disagree on boundary samples and PCM values.
 
-Resampling supports 1–768 kHz. Unusual rate ratios with large denominators may exceed the available GPU memory. The model processes windows on the GPU and keeps the signal and output stems in system RAM. For sample rates other than 44.1 kHz, resampling uses the entire recording on the GPU at once, as in the original implementation. On long inputs this may account for most of the VRAM usage.
+Resampling supports 1–768 kHz. Unusual rate ratios with large denominators may exceed the available GPU memory.
+
+### How the CPU and GPU share work
+
+The GPU runs the network on eight-second windows. While the GPU encodes one window, the CPU prepares the next samples and processes the finalized part of the preceding window. The CPU checks samples, calculates the residual for `other` or `reverb` and writes temporary WAVs. The final filenames appear after successful inference. In batch mode the CPU decodes the first recording during model loading, then prepares at most one additional recording ahead of the GPU.
+
+On the tested system, the CPU also handles eligible resampling work on long recordings using AVX2 and FMA. For example, 48 kHz recordings of 32 seconds or longer can use this path in both directions. Convolutions that require cuDNN for bitwise agreement stay on the GPU. Other sample rates, hardware or library plans can fall back to whole-recording GPU resampling, which may use more VRAM. See the [benchmark report](BENCHMARK.md) for conditions and results.
 
 Each input gets its own folder. Use separate output destinations for files that have the same base name and different extensions. Existing WAV files are protected against overwriting.
 
@@ -118,7 +124,7 @@ cl /Iinclude examples\separate.c target\release\stem_fission_core.dll.lib /Fetar
 ```
 
 1. Call `sf_create` once. Pass strings as UTF-8. Use each handle from a single thread.
-2. For files, call `sf_separate_file` with the destination folder for the stems. For PCM, call `sf_separate` with interleaved float32 input. The output layout is `[stem][frame][2]`. Allocate `sf_stem_count(handle) * frames * 2` floats. Use `sf_stem_name` to read the stem order.
+2. For files, call `sf_separate_file` with the destination folder for the stems. For PCM, call `sf_separate` with interleaved float32 input. The output layout is `[stem][frame][2]`. Allocate `sf_stem_count(handle) * frames * 2` floats. Use `sf_stem_name` to read the stem order. With no callback the library fills the buffer incrementally. Read the output only on success. Cancellation through a callback leaves the buffer unchanged.
 3. On failure, read `sf_last_error()` on the same thread. Call `sf_destroy` after the last input.
 
 In Rust, use `stem_fission_core::Separator::new` and `Separator::separate`. See [examples/bench.rs](examples/bench.rs) for model reuse.
@@ -137,7 +143,7 @@ cargo run --release --locked --example bench -- --model v1-Small
 cargo run --release --locked --example bench -- --model v1-Large --stems vocals
 ```
 
-For every quality setting, [tests/parity.py](tests/parity.py) generates test inputs, runs both implementations and compares complete WAV files, including the headers. The `--sweep` flag adds 106 cases with different sample rates, window boundaries and encoder input sizes. It covers stem selection, louder-channel selection, integer PCM, silence, signed zeros and low amplitudes. Run it from the project root in a separate Python 3.11+ environment with PyTorch and torchaudio 2.11.0+cu130 and NumPy. The original project uses its own WAV decoder.
+For every quality setting, [tests/parity.py](tests/parity.py) generates test inputs, runs both implementations and compares complete WAV files, including the headers. The `--sweep` flag adds 123 cases with different sample rates, window boundaries and encoder input sizes. It covers stem selection, louder-channel selection, integer PCM, silence, signed zeros, low amplitudes and streaming resampler boundaries. Run it from the project root in a separate Python 3.11+ environment with PyTorch and torchaudio 2.11.0+cu130 and NumPy. The original project uses its own WAV decoder.
 
 ```powershell
 git clone https://github.com/facebookresearch/stem-fission ../stem-fission-reference
@@ -145,13 +151,14 @@ git -C ../stem-fission-reference checkout 68b464ecb92f6d6b60747e52a46279b77e401d
 python tests/parity.py ../stem-fission-reference --sweep
 ```
 
-In the same environment, [tests/benchmark.py](tests/benchmark.py) alternates PyTorch and C ABI calls on the same stereo input from the Rust benchmark. It checks every result, including warm-up, against the first PyTorch output. Timings exclude loading weights.
+In the same environment, [tests/benchmark.py](tests/benchmark.py) runs PyTorch and then the C ABI on the same stereo input from the Rust benchmark. It checks every result, including warm-up, against the first PyTorch output. Timings exclude loading weights. The `--stream` option tests Small on 95 seconds plus 11 frames at both 48 and 192 kHz, including CPU and GPU resampling.
 
 ```powershell
 cargo build --release --locked --lib --example bench
 python tests/benchmark.py ../stem-fission-reference
 python tests/benchmark.py ../stem-fission-reference --quality high --runs 3
 python tests/benchmark.py ../stem-fission-reference --quality highest --runs 3
+python tests/benchmark.py ../stem-fission-reference --stream --runs 6
 ```
 
 See the [benchmark report and limitations](BENCHMARK.md). The repository retains the licenses for the [original project](LICENSE), [encoder](LICENSE_PupuM2D) and [Cephes coefficients](LICENSE_Cephes). The CUDA integration with cudarc draws on [DeFormer](https://github.com/mryolkis/deformer/tree/b3ed95ba0d153940bf7ce5e9f6c51d1fea26cf0f).

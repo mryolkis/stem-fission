@@ -12,7 +12,11 @@ use cudarc::{
     },
     driver::{CudaSlice, CudaStream, DevicePtr, DevicePtrMut, DeviceRepr},
 };
-use std::{cell::RefCell, ffi::c_void, ptr};
+use std::{
+    cell::{RefCell, RefMut},
+    ffi::c_void,
+    ptr,
+};
 
 const IDS: [i64; 3] = [120, 119, 121]; // x, w, y
 
@@ -28,10 +32,31 @@ struct Conv {
 
 pub(super) struct Dnn {
     handle: cudnnHandle_t,
-    plans: RefCell<Vec<(Conv, Desc, usize)>>,
+    plans: RefCell<Vec<Plan>>,
+}
+
+struct Plan {
+    key: Conv,
+    descriptor: Desc,
+    workspace: usize,
+    engine: i64,
 }
 
 impl Dnn {
+    pub(super) fn preload(stream: &CudaStream) -> Result<()> {
+        // Full 44.1 -> 24 kHz window used by the audio encoder.
+        use super::WINDOW;
+        Self::new(stream)?.plan(Conv {
+            ty: cudnnDataType_t::CUDNN_DATA_FLOAT,
+            x: [1, 1, 1, WINDOW + 171],
+            w: [80, 1, 1, 171],
+            y: [1, 80, 1, WINDOW / 147 + 1],
+            stride: [1, 147],
+            pad: 0,
+        })?;
+        Ok(())
+    }
+
     pub fn new(stream: &CudaStream) -> Result<Self> {
         let dnn = Self {
             handle: result::create_handle()?,
@@ -116,14 +141,10 @@ impl Desc {
         Ok(self)
     }
 
-    fn tensor(shape: [usize; 4], id: i64, ty: cudnnDataType_t, nhwc: bool) -> Result<Self> {
+    fn tensor(shape: [usize; 4], id: i64, ty: cudnnDataType_t) -> Result<Self> {
         let dims = shape.map(|v| v as i64);
         let [_, c, h, w] = dims;
-        let strides = if nhwc {
-            [c * h * w, 1, c * w, c]
-        } else {
-            [c * h * w, h * w, w, 1]
-        };
+        let strides = [c * h * w, h * w, w, 1];
         let t = Self::new(CUDNN_BACKEND_TENSOR_DESCRIPTOR)?;
         t.set(CUDNN_ATTR_TENSOR_DATA_TYPE, CUDNN_TYPE_DATA_TYPE, &[ty])?;
         t.set(CUDNN_ATTR_TENSOR_DIMENSIONS, CUDNN_TYPE_INT64, &dims)?;
@@ -133,7 +154,7 @@ impl Desc {
         t.finish()
     }
 
-    fn plan(&self, handle: cudnnHandle_t) -> Result<Self> {
+    fn plan(&self, handle: cudnnHandle_t) -> Result<(Self, i64)> {
         let heur = Self::new(CUDNN_BACKEND_ENGINEHEUR_DESCRIPTOR)?;
         heur.set(
             CUDNN_ATTR_ENGINEHEUR_OPERATION_GRAPH,
@@ -189,7 +210,15 @@ impl Desc {
                 &[config.0],
             )?;
             if let Ok(plan) = plan.finish() {
-                return Ok(plan);
+                let mut id = [-1i64];
+                // An unavailable engine ID only disables streaming resampling.
+                if !matches!(
+                    engine.get(CUDNN_ATTR_ENGINE_GLOBAL_INDEX, CUDNN_TYPE_INT64, &mut id),
+                    Ok(1)
+                ) {
+                    id[0] = -1;
+                }
+                return Ok((plan, id[0]));
             }
         }
         anyhow::bail!("cuDNN found no supported forward convolution")
@@ -197,13 +226,11 @@ impl Desc {
 }
 
 impl Dnn {
-    fn plan(&self, key: Conv) -> Result<(Conv, Desc, usize)> {
-        // Match the contiguous NCHW view of the waveform/patch embedding
-        // and the channels-last spectral convolutions in the separator.
-        let nhwc = key.x[1] > 1;
-        let xt = Desc::tensor(key.x, IDS[0], key.ty, nhwc)?;
-        let wt = Desc::tensor(key.w, IDS[1], key.ty, nhwc)?;
-        let yt = Desc::tensor(key.y, IDS[2], key.ty, nhwc)?;
+    fn plan(&self, key: Conv) -> Result<Plan> {
+        // The waveform and patch embedding use contiguous NCHW tensors.
+        let xt = Desc::tensor(key.x, IDS[0], key.ty)?;
+        let wt = Desc::tensor(key.w, IDS[1], key.ty)?;
+        let yt = Desc::tensor(key.y, IDS[2], key.ty)?;
         let conv = Desc::new(CUDNN_BACKEND_CONVOLUTION_DESCRIPTOR)?;
         conv.set(
             CUDNN_ATTR_CONVOLUTION_COMP_TYPE,
@@ -273,14 +300,59 @@ impl Dnn {
             &[op.0],
         )?;
         let graph = graph.finish()?;
-        let plan = graph.plan(self.handle)?;
+        let (descriptor, engine) = graph.plan(self.handle)?;
         let mut size = [0i64];
-        plan.get(
+        descriptor.get(
             CUDNN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE,
             CUDNN_TYPE_INT64,
             &mut size,
         )?;
-        Ok((key, plan, size[0].max(1) as usize))
+        Ok(Plan {
+            key,
+            descriptor,
+            workspace: size[0].max(1) as usize,
+            engine,
+        })
+    }
+
+    // Bound the cache even when a long-lived handle sees many different
+    // rates and lengths. A split must check the same plan it will execute.
+    fn cached(&self, key: Conv) -> Result<RefMut<'_, Plan>> {
+        let mut plans = self.plans.borrow_mut();
+        let index = if let Some(i) = plans.iter().position(|p| p.key == key) {
+            i
+        } else {
+            let entry = self.plan(key)?;
+            if plans.len() == 16 {
+                plans.remove(0);
+            }
+            plans.push(entry);
+            plans.len() - 1
+        };
+        Ok(RefMut::map(plans, |plans| &mut plans[index]))
+    }
+
+    // On the pinned Ada runtime, engine 28 accumulates these stereo FIRs
+    // with one FP32 FMA per tap, in increasing order. Engines 48 and 53
+    // can give different bits even for the same filter coefficients.
+    pub(super) fn fir_engine(
+        &self,
+        frames: usize,
+        src: usize,
+        dst: usize,
+        width: usize,
+    ) -> Option<i64> {
+        let taps = src + 2 * width;
+        self.cached(Conv {
+            ty: cudnnDataType_t::CUDNN_DATA_FLOAT,
+            x: [2, 1, 1, frames + taps],
+            w: [dst, 1, 1, taps],
+            y: [2, dst, 1, frames / src + 1],
+            stride: [1, src],
+            pad: 0,
+        })
+        .ok()
+        .map(|plan| plan.engine)
     }
 }
 
@@ -317,24 +389,11 @@ impl Gpu {
             stride,
             pad,
         };
-        // Most windows have identical shapes. Keep enough plans for
-        // full and partial windows, bounding the cost of varying rates
-        // and track lengths on a long-lived FFI handle.
-        let mut plans = self.dnn.plans.borrow_mut();
-        let (_, plan, size) = if let Some(found) = plans.iter().find(|(k, _, _)| *k == key) {
-            found
-        } else {
-            let entry = self.dnn.plan(key)?;
-            if plans.len() == 16 {
-                plans.remove(0);
-            }
-            plans.push(entry);
-            plans.last().unwrap()
-        };
+        let plan = self.dnn.cached(key)?;
         // beta=0 writes every output. Inputs, output and scratch are
         // whole CUDA allocations on this handle's single private stream.
         let mut y = unsafe { self.stream.alloc::<T>(len)? };
-        let mut work = unsafe { self.stream.alloc::<u8>(*size)? };
+        let mut work = unsafe { self.stream.alloc::<u8>(plan.workspace)? };
         {
             let (xp, _x) = x.device_ptr(&self.stream);
             let (wp, _w) = w.device_ptr(&self.stream);
@@ -354,7 +413,7 @@ impl Gpu {
             )?;
             let args = args.finish()?;
             unsafe {
-                cudnnBackendExecute(self.dnn.handle, plan.0, args.0).result()?;
+                cudnnBackendExecute(self.dnn.handle, plan.descriptor.0, args.0).result()?;
             }
         }
         Ok(y)

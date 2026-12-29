@@ -1,29 +1,26 @@
 use super::*;
 
 impl Gpu {
-    fn layer_norm(&self, w: &Weights, p: &str, x: &Tensor) -> Result<Tensor> {
+    fn layer_norm(
+        &self,
+        w: &Weights,
+        p: &str,
+        x: &mut Tensor,
+        projection: Option<Tensor>,
+    ) -> Result<Tensor> {
         let scale = &w[&format!("{p}.weight")];
         let bias = &w[&format!("{p}.bias")];
         let d = scale.len();
         ensure!(matches!(d, 1024 | 1280) && x.len().is_multiple_of(d));
-        let mut y = self.tensor(x.len())?;
-        launch!(self, "layer_norm", x.len() / d, 128; x, scale, bias, &mut y, &(d as i32));
+        let add = projection.is_some();
+        let mut y = match projection {
+            Some(y) => y,
+            None => self.tensor(x.len())?,
+        };
+        ensure!(x.len() == y.len());
+        launch!(self, "layer_norm", x.len() / d, 128;
+            x, scale, bias, &mut y, &(d as i32), &i32::from(add));
         Ok(y)
-    }
-
-    fn project_add(
-        &self,
-        w: &Weights,
-        p: &str,
-        input: &Tensor,
-        ci: usize,
-        x: &mut Tensor,
-    ) -> Result<()> {
-        let projection = self.linear(w, p, input, ci)?;
-        ensure!(x.len() == projection.len() && x.len().is_multiple_of(2));
-        let n = x.len() / 2;
-        launch!(self, "add_residual", n.div_ceil(256), 256; x, &projection, &(n as i32));
-        Ok(())
     }
 
     fn gated(&self, x: Tensor, d: usize) -> Result<Tensor> {
@@ -49,59 +46,68 @@ impl Gpu {
             [4, 16],
             0,
         )?;
-        let patches = self.transpose_bias(patches, &w["patch_embedding.bias"])?;
+        let mut patches = self.transpose_bias(patches, &w["patch_embedding.bias"])?;
         let tokens = patches.len() / d;
         let steps = tokens / 8;
-        let mut x = self.layer_norm(w, "patch_norm", &patches)?;
-        let table = self.rotary(tokens, d / 16, true)?;
+        let mut x = self.layer_norm(w, "patch_norm", &mut patches, None)?;
+        drop(patches);
+        let table = self.audio_rotary(tokens, d / 16)?;
         let mut pooled = self.tensor(steps * 1024 * layers)?;
+        let mut projection = None;
         for layer in 0..layers {
-            if layer != 0 {
-                let p = format!("blocks.{}", layer - 1);
-                let input = self.layer_norm(w, &format!("{p}.attention_norm"), &x)?;
-                // The smaller GEMMs can select split-K or a different
-                // accumulation order on Ada. Preserve cuBLASLt for them.
-                let mut qkv = self.tensor(3 * x.len())?;
-                if tokens > 1024 {
-                    let kernel = if d == 1024 {
-                        "encoder_qkv1024"
-                    } else {
-                        "encoder_qkv1280"
-                    };
-                    launch!(self, kernel, tokens.div_ceil(128) * (3 * d / 64), 128;
-                        &input, &w[&format!("{p}.qkv.weight")], &w[&format!("{p}.qkv.bias")],
-                        &mut qkv, &(tokens as i32), &table);
-                } else {
-                    let raw = self.linear(w, &format!("{p}.qkv"), &input, d)?;
-                    launch!(self, "rotate", tokens, 3 * d / 8;
-                        &raw, &mut qkv, &table, &(tokens as i32), &((d / 16) as i32));
-                }
-                drop(input);
-                let mut att = self.tensor(x.len())?;
-                let name = if d == 1024 { "audio64" } else { "audio80" };
-                launch!(self, name, tokens.div_ceil(64) * 16, 128;
-                    &qkv, &qkv, &qkv, &qkv, &qkv, &mut att, &(tokens as i32), &(tokens as i32),
-                    &16i32, &0i32, &0i32);
-                drop(qkv);
-                self.project_add(w, &format!("{p}.attention_out"), &att, d, &mut x)?;
-                drop(att);
-                let input = self.layer_norm(w, &format!("{p}.feed_forward_norm"), &x)?;
-                let name = format!("{p}.feed_forward_in");
-                let ff = if tokens >= 512 {
-                    self.activated(w, &name, &input, d)?
-                } else {
-                    let ff = self.linear(w, &name, &input, d)?;
-                    self.gated(ff, d * 4)?
-                };
-                drop(input);
-                self.project_add(w, &format!("{p}.feed_forward_out"), &ff, 4 * d, &mut x)?;
-                if layer + 1 == layers {
-                    x = self.layer_norm(w, "norm", &x)?;
-                }
-            }
+            let p = format!("blocks.{layer}");
+            let last = layer + 1 == layers;
+            let norm = if last {
+                "norm"
+            } else {
+                &format!("{p}.attention_norm")
+            };
+            let input = self.layer_norm(w, norm, &mut x, projection)?;
+            // Only the final pooled features include the output LayerNorm.
+            let pool = if last { &input } else { &x };
             launch!(self, "pool", steps * 4, 256;
-                &x, &mut pooled, &((d / 128) as i32), &(layers as i32), &(layer as i32),
+                pool, &mut pooled, &((d / 128) as i32), &(layers as i32), &(layer as i32),
                 &((steps * 1024) as i32));
+            if last {
+                break;
+            }
+            // The smaller GEMMs can select split-K or a different
+            // accumulation order on Ada. Preserve cuBLASLt for them.
+            let mut qkv = self.tensor(3 * x.len())?;
+            if tokens > 1024 {
+                let kernel = if d == 1024 {
+                    "encoder_qkv1024"
+                } else {
+                    "encoder_qkv1280"
+                };
+                launch!(self, kernel, tokens.div_ceil(64) * (3 * d / 128), 128;
+                    &input, &w[&format!("{p}.qkv.weight")], &w[&format!("{p}.qkv.bias")],
+                    &mut qkv, &(tokens as i32), &table);
+            } else {
+                let raw = self.linear(w, &format!("{p}.qkv"), &input, d)?;
+                launch!(self, "rotate", tokens, 3 * d / 8;
+                    &raw, &mut qkv, &table, &(tokens as i32), &((d / 16) as i32));
+            }
+            drop(input);
+            let mut att = self.tensor(x.len())?;
+            let name = if d == 1024 { "audio64" } else { "audio80" };
+            launch!(self, name, tokens.div_ceil(64) * 16, 128;
+                &qkv, &qkv, &qkv, &qkv, &qkv, &mut att, &(tokens as i32), &(tokens as i32),
+                &16i32, &0i32, &0i32);
+            drop(qkv);
+            let delta = self.linear(w, &format!("{p}.attention_out"), &att, d)?;
+            drop(att);
+            let input =
+                self.layer_norm(w, &format!("{p}.feed_forward_norm"), &mut x, Some(delta))?;
+            let name = format!("{p}.feed_forward_in");
+            let ff = if tokens >= 512 {
+                self.activated(w, &name, input.as_view(), d)?
+            } else {
+                let ff = self.linear(w, &name, &input, d)?;
+                self.gated(ff, d * 4)?
+            };
+            drop(input);
+            projection = Some(self.linear(w, &format!("{p}.feed_forward_out"), &ff, 4 * d)?);
         }
         let frames = valid.div_ceil(441);
         let mut features = self.tensor(frames * layers * 1024)?;

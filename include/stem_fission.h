@@ -32,7 +32,10 @@ const char *sf_stem_name(const SfSeparator *handle, size_t index);
 /* Input is interleaved mono or stereo normalized float32 PCM. Output layout
    [sf_stem_count(handle)][frames][2], interleaved stereo per stem.
    output_len counts floats, NOT bytes. Buffers must not overlap. Caller
-   owns both buffers. Returns 0 on success and -1 on failure or cancellation. */
+   owns both buffers. Returns 0 on success and -1 on failure or cancellation.
+   With a progress callback, cancellation leaves the output untouched.
+   Without a callback, completed spans are written directly during inference.
+   Only use the output after a successful return. */
 int sf_separate(SfSeparator *handle, const float *input, size_t frames, uint32_t channels,
                 uint32_t sample_rate, float *output, size_t output_len, SfProgress progress, void *user);
 
