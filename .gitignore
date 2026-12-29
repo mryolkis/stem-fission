@@ -1,0 +1,7 @@
+/target/
+/.refs/
+/separated/
+/weights/
+*.pt
+*.part
+/dist/

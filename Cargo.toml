@@ -1,0 +1,45 @@
+[package]
+name = "stem-fission"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Native Rust and CUDA inference for Meta Stem Fission"
+default-run = "stem-fission"
+
+[lib]
+name = "stem_fission_core"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = ["gui"]
+gui = ["dep:gpui", "dep:gpui_platform", "dep:rfd"]
+
+[[bin]]
+name = "stem-fission-gui"
+path = "src/bin/gui/main.rs"
+required-features = ["gui"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.6", features = ["derive"] }
+cudarc = { version = "=0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "cublaslt", "cufft", "cudnn-09010", "f16", "cuda-13020", "dynamic-loading"] }
+gpui = { version = "0.3.0", optional = true }
+gpui_platform = { version = "0.3.0", optional = true, features = ["x11", "wayland"] }
+half = "2"
+nom = "7"
+repugnant-pickle = "0.0.1"
+rfd = { version = "0.16", optional = true }
+sha2 = "0.10"
+symphonia = { version = "0.5.5", default-features = false, features = ["wav", "pcm", "flac", "mp3", "ogg", "vorbis", "isomp4", "aac"] }
+sys-locale = "0.3.2"
+tempfile = "3"
+ureq = "3.4"
+zip = { version = "9", default-features = false }
+bytemuck = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_LibraryLoader"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+hound = "3.5"

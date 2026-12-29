@@ -1,0 +1,351 @@
+use crate::{
+    Frame, Model, Options, Progress, Report, Stem, Track, WINDOW, Window,
+    weights::{Archive, Checkpoint},
+};
+use anyhow::{Context, Result, ensure};
+use cudarc::{
+    cufft::{
+        CudaFft,
+        sys::{cufftType::*, float2},
+    },
+    driver::{CudaContext, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg},
+    nvrtc::Ptx,
+};
+use half::bf16 as B;
+use std::{collections::HashMap, sync::Arc};
+
+type Tensor = CudaSlice<B>;
+type Pcm = CudaSlice<f32>;
+type Weights = HashMap<String, Tensor>;
+const FRAMES: usize = 801;
+const FREQ: usize = 1025;
+
+fn output_smem(d: usize) -> u32 {
+    // Two 32-wide BF16 tiles, each with 64 input and d weight rows.
+    (2 * 32 * (64 + d) * size_of::<B>()) as u32
+}
+
+macro_rules! launch {
+    ($g:expr, $name:expr, $grid:expr, $block:expr; $($arg:expr),+ $(,)?) => {{
+        launch!($g, $name, $grid, $block, 0; $($arg),+)
+    }};
+    ($g:expr, $name:expr, $grid:expr, $block:expr, $sm:expr; $($arg:expr),+ $(,)?) => {{
+        let kernel = $g.module.load_function($name)?;
+        let config = LaunchConfig {
+            grid_dim: ($grid as u32, 1, 1),
+            block_dim: ($block as u32, 1, 1),
+            shared_mem_bytes: $sm,
+        };
+        // Every launch is on the sole stream. The signatures and lengths
+        // below match kernels.cu and the fixed, verified model dimensions.
+        unsafe { $g.stream.launch_builder(&kernel)$(.arg($arg))+.launch(config) }
+            .with_context(|| format!("CUDA kernel {}", $name))?;
+    }}
+}
+mod audio;
+mod conv;
+use conv::Dnn;
+mod linear;
+use linear::Blas;
+mod encoder;
+#[cfg(windows)]
+mod runtime;
+mod separator;
+
+pub(crate) struct Gpu {
+    stream: Arc<CudaStream>,
+    module: Arc<CudaModule>,
+    blas: Blas,
+    dnn: Dnn,
+    gelu: Tensor,
+    mel: CudaFft,
+    analysis: CudaFft,
+    synthesis: CudaFft,
+    filters: CudaSlice<f32>,
+    hann: CudaSlice<f32>,
+    encoder: Weights,
+    separators: Vec<(Weights, Vec<Stem>)>,
+    model: Model,
+}
+
+impl Gpu {
+    pub fn new(opt: &Options, stems: &[Stem], report: &mut Report<'_>) -> Result<Self> {
+        let dir = opt
+            .weights_dir
+            .clone()
+            .unwrap_or_else(crate::default_weights_dir);
+        let (enc, nets) = opt.model.checkpoints(stems);
+        let files: Vec<_> = std::iter::once(enc)
+            .chain(nets.iter().map(|(ck, _)| *ck))
+            .collect();
+        // Validate the device before downloading any missing weights.
+        let mut gpu = None;
+        for ck in &files {
+            if !ck.path(&dir).try_exists()? {
+                if gpu.is_none() {
+                    gpu = Some(Self::init(opt, report)?);
+                }
+                ck.download(&dir, report)?;
+            }
+        }
+        // Start verification while CUDA loads. A zero-capacity channel lets
+        // the reader prepare at most one more file during each GPU upload.
+        std::thread::scope(|scope| {
+            let (send, recv) = std::sync::mpsc::sync_channel(0);
+            scope.spawn(move || {
+                for ck in files {
+                    if send.send(ck.prepare(&dir)).is_err() {
+                        break;
+                    }
+                }
+            });
+            let mut gpu = match gpu {
+                Some(gpu) => gpu,
+                None => Self::init(opt, report)?,
+            };
+            let mut load = |ck: Checkpoint| -> Result<Weights> {
+                report(ck.progress(false))?;
+                let archive = recv.recv()??;
+                report(ck.progress(true))?;
+                let weights = gpu.load(&archive, report)?;
+                // Release the large host buffers while uploading the next model.
+                scope.spawn(move || drop(archive));
+                Ok(weights)
+            };
+            let encoder = load(enc)?;
+            let mut separators = Vec::new();
+            for (ck, names) in nets {
+                separators.push((load(ck)?, names));
+            }
+            gpu.encoder = encoder;
+            gpu.separators = separators;
+            Ok(gpu)
+        })
+    }
+
+    fn init(opt: &Options, report: &mut Report<'_>) -> Result<Self> {
+        unsafe {
+            ensure!(
+                cudarc::driver::sys::is_culib_present(),
+                "NVIDIA CUDA driver not found"
+            );
+        }
+        // The driver can retain the primary context while the independent
+        // CUDA libraries are being verified. Keep reports on the caller.
+        #[cfg(windows)]
+        let ctx = std::thread::scope(|scope| -> Result<_> {
+            let init = scope.spawn(|| CudaContext::new(opt.device));
+            runtime::load(report)?;
+            init.join()
+                .map_err(|_| anyhow::anyhow!("CUDA driver initialization failed"))?
+                .context("Cannot open CUDA device")
+        })?;
+        #[cfg(not(windows))]
+        let ctx = CudaContext::new(opt.device).context("Cannot open CUDA device")?;
+        ctx.bind_to_thread()?;
+        unsafe {
+            ensure!(
+                cudarc::cudnn::sys::is_culib_present(),
+                "cuDNN 9.19 not found"
+            );
+            ensure!(
+                cudarc::cublaslt::sys::is_culib_present(),
+                "cuBLASLt not found. Check CUDA Toolkit 13 on PATH."
+            );
+            ensure!(
+                cudarc::cufft::sys::is_culib_present(),
+                "cuFFT not found. Check CUDA Toolkit 13 on PATH."
+            );
+        }
+        let (major, minor) = ctx.compute_capability()?;
+        ensure!(major >= 8, "GPU lacks BF16 Tensor Cores (requires SM 8.0+)");
+        report(Progress::Device(format!(
+            "{}, SM {major}.{minor}, {} MiB",
+            ctx.name()?,
+            ctx.total_mem()? >> 20
+        )))?;
+        // This context owns a single private stream and shares no allocations
+        // with callers. No CUDA event per tensor is necessary.
+        unsafe {
+            ctx.disable_event_tracking();
+        }
+        let stream = ctx.new_stream()?;
+        let module = ctx.load_module(Ptx::from_binary(
+            include_bytes!(concat!(env!("OUT_DIR"), "/fission.fatbin")).to_vec(),
+        ))?;
+        use cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES;
+        let kernels: &[(&str, usize)] = if opt.model == Model::Small {
+            &[("att_out384", 384), ("conv_out384", 384)]
+        } else {
+            &[("att_out512", 512)]
+        };
+        for &(name, d) in kernels {
+            module.load_function(name)?.set_attribute(
+                CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                output_smem(d) as i32,
+            )?;
+        }
+        let blas = Blas::new(&stream)?;
+        let mel = CudaFft::plan_1d(1024, CUFFT_R2C, 800, stream.clone())?;
+        let inputs = if opt.model == Model::Large { 2 } else { 1 };
+        let outputs = match opt.model {
+            Model::Large => 2,
+            Model::Small => 4,
+            Model::Dereverb => 1,
+        };
+        let analysis = CudaFft::plan_1d(2048, CUFFT_R2C, 801 * 2 * inputs, stream.clone())?;
+        let synthesis = CudaFft::plan_1d(2048, CUFFT_C2R, 801 * 2 * outputs, stream.clone())?;
+        let dnn = Dnn::new(&stream)?;
+        let mut gpu = Self {
+            filters: unsafe { stream.alloc(128 * 513)? },
+            hann: unsafe { stream.alloc(80 * 171)? },
+            gelu: unsafe { stream.alloc(65536)? },
+            stream,
+            module,
+            blas,
+            dnn,
+            mel,
+            analysis,
+            synthesis,
+            encoder: Weights::new(),
+            separators: Vec::new(),
+            model: opt.model,
+        };
+        launch!(gpu, "make_gelu", 256, 256; &mut gpu.gelu);
+        launch!(gpu, "mel_bank", 513, 128; &mut gpu.filters);
+        launch!(gpu, "sinc_coeff", (80usize * 171).div_ceil(256), 256;
+            &mut gpu.hann, &147i32, &80i32, &12i32, &1i32);
+        Ok(gpu)
+    }
+
+    fn load(&self, archive: &Archive, report: &mut Report<'_>) -> Result<Weights> {
+        let mut weights = Weights::new();
+        archive.read(report, |name, data| {
+            let spec = if self.model == Model::Small { 128 } else { 192 };
+            let group: usize = match (name, self.model) {
+                ("encoder.conv_out.weight", _) => spec,
+                ("decoder.conv_in.weight", Model::Small) => 64,
+                ("decoder.conv_in.weight", _) => 32,
+                _ => 0,
+            };
+            let tensor = if name.ends_with(".attention.bias") {
+                let keys = if name == "encoder.attention.bias" {
+                    FREQ
+                } else if self.model == Model::Small {
+                    128usize
+                } else {
+                    256usize
+                };
+                ensure!(data.len().is_multiple_of(keys));
+                let src = self.stream.clone_htod(data)?;
+                let n = data.len() / keys * keys.next_multiple_of(64) / 2;
+                let mut packed = self.tensor(n * 2)?;
+                launch!(self, "pack_attention_bias", n.div_ceil(256), 256;
+                    &src, &mut packed, &(keys as i32), &(n as i32));
+                packed
+            } else if name == "encoder.conv_in.weight"
+                || name.ends_with(".time.conv.conv.weight")
+                || (name.starts_with("downsample.") && name.ends_with(".conv.weight"))
+            {
+                // All filters use the same coefficient at a given step.
+                let mut packed = vec![B::ZERO; data.len()];
+                let outputs = if name == "encoder.conv_in.weight" {
+                    spec
+                } else {
+                    384
+                };
+                ensure!(data.len().is_multiple_of(outputs));
+                let k = data.len() / outputs;
+                for (i, &v) in data.iter().enumerate() {
+                    packed[(i % k) * outputs + i / k] = v;
+                }
+                self.stream.clone_htod(&packed)?
+            } else if name == "decoder.conv_out.weight" {
+                // The mask convolution stages 32 input channels at a time.
+                let channels = if self.model == Model::Dereverb { 4 } else { 16 };
+                ensure!(data.len() == channels * spec * 9);
+                let pitch = channels.max(8);
+                let mut packed = vec![B::ZERO; pitch * spec * 9];
+                for (i, &v) in data.iter().enumerate() {
+                    let c = i / 9 % spec;
+                    let k = c / 32 * 9 + i % 9;
+                    let out = i / (9 * spec);
+                    packed[(k * pitch + out) * 32 + c % 32] = v;
+                }
+                self.stream.clone_htod(&packed)?
+            } else if group != 0 {
+                let pitch = 9 * group;
+                ensure!(data.len().is_multiple_of(pitch));
+                let mut packed = vec![B::ZERO; data.len()];
+                for (a, b) in data.chunks_exact(pitch).zip(packed.chunks_exact_mut(pitch)) {
+                    for c in 0..group {
+                        for k in 0..9 {
+                            b[k * group + c] = a[c * 9 + k];
+                        }
+                    }
+                }
+                self.stream.clone_htod(&packed)?
+            } else {
+                self.stream.clone_htod(data)?
+            };
+            weights.insert(name.to_owned(), tensor);
+            Ok(())
+        })?;
+        Ok(weights)
+    }
+
+    fn tensor(&self, len: usize) -> Result<Tensor> {
+        // All callers write every element before the tensor is read.
+        Ok(unsafe { self.stream.alloc(len)? })
+    }
+
+    fn transpose_bias(&self, x: Tensor, bias: &Tensor) -> Result<Tensor> {
+        let d = bias.len();
+        let rows = x.len() / d;
+        let mut y = self.tensor(x.len())?;
+        launch!(self, "transpose_bias", rows.div_ceil(32) * (d / 32), 256;
+            &x, bias, &mut y, &(rows as i32), &(d as i32));
+        Ok(y)
+    }
+
+    fn linear(&self, w: &Weights, p: &str, x: &Tensor, ci: usize) -> Result<Tensor> {
+        let weight = &w[&format!("{p}.weight")];
+        let bias = w.get(&format!("{p}.bias"));
+        let mut y = self.tensor(x.len() / ci * (weight.len() / ci))?;
+        self.blas
+            .project(x, weight, bias, [x.len() / ci, ci], &mut y)
+            .with_context(|| p.to_string())?;
+        if p.starts_with("adapters.") && p.ends_with(".proj_in") {
+            let n = y.len() / 8;
+            launch!(self, "gelu", n.div_ceil(256), 256; &mut y, &self.gelu, &(n as i32));
+        }
+        Ok(y)
+    }
+
+    // Each CTA produces 64 channels of the linear transform. Gated
+    // projections immediately combine the two halves into 32 outputs.
+    fn activated(&self, w: &Weights, p: &str, x: &Tensor, d: usize) -> Result<Tensor> {
+        let rows = x.len() / d;
+        let bias = &w[&format!("{p}.bias")];
+        let weights = &w[&format!("{p}.weight")];
+        let (kernel, output) = match (d, bias.len()) {
+            (128, 512) => ("spectral128", 2 * d),
+            (192, 768) => ("spectral192", 2 * d),
+            (384, 768) => ("conv384", d),
+            (1024, 8192) => ("encoder_ff1024", 4 * d),
+            (1280, 10240) => ("encoder_ff1280", 4 * d),
+            _ => anyhow::bail!("Unexpected projection shape for {p}"),
+        };
+        let grid = rows.div_ceil(128) * (bias.len() / 64);
+        let mut y = self.tensor(rows * output)?;
+        launch!(self, kernel, grid, 128; x, weights, bias, &mut y, &(rows as i32), &self.gelu);
+        Ok(y)
+    }
+
+    fn rotary(&self, n: usize, d: usize, audio: bool) -> Result<Pcm> {
+        let mut table = unsafe { self.stream.alloc(n * d)? };
+        launch!(self, "rotary_table", (n * d / 2).div_ceil(256), 256;
+            &mut table, &(n as i32), &(d as i32), &i32::from(audio));
+        Ok(table)
+    }
+}
