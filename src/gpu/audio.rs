@@ -1,4 +1,5 @@
 use super::*;
+use crate::View;
 
 // On shorter recordings the first and last FIR spans dominate. There
 // are too few intervening windows to hide their cost behind the encoder.
@@ -87,15 +88,26 @@ pub(crate) struct Fir<T = Vec<[f32; 8]>> {
 }
 
 impl Fir {
-    pub fn prefetch(&self, input: &[Frame], start: usize, out: &mut [Frame]) {
+    pub fn prefetch(
+        &self,
+        input: &[Frame],
+        view: View,
+        out: &mut [Frame],
+        span: std::ops::Range<usize>,
+    ) {
+        // The first window was computed on CUDA, including its left edge.
+        // A custom hop can end mid-period. Finish that period now so the
+        // next call starts at phase zero without repeating any samples.
+        let boundary = |n: usize| n.next_multiple_of(self.dst).min(out.len());
+        let start = boundary(span.start);
+        let end = boundary(span.end);
+        let out = &mut out[start..end];
         if out.is_empty() {
             return;
         }
-        // The first window was computed on CUDA, including its left edge.
-        // Regular hops are whole periods. Dereverb's last hop can be
-        // shorter, but there are no later reads after that partial span.
-        debug_assert!(start.is_multiple_of(self.dst));
         let first = start / self.dst * self.src - self.width;
+        let last = end.div_ceil(self.dst) * self.src + self.width;
+        let input = view.pcm(&input[first..last.min(input.len())]);
         // A single phase or a very long filter can take most of the
         // encoder interval. Split at complete groups of four periods.
         let block = if self.dst == 1 || self.src > 640 {
@@ -104,7 +116,7 @@ impl Fir {
             out.len()
         };
         crate::check_spans(out.chunks_mut(block), |i, part| {
-            let pos = first + i * block / self.dst * self.src;
+            let pos = i * block / self.dst * self.src;
             // cpu_fir_available checked the required CPU features.
             unsafe { fir_tail(&input[pos..], part, &self.weights, self.src, self.dst) }
             true
@@ -137,6 +149,35 @@ impl<T> Fir<T> {
         } else {
             read.saturating_sub(self.width) / self.src * self.dst
         }
+    }
+}
+
+#[test]
+fn input_filter_keeps_phase_and_tta_at_partial_hops() {
+    if !cpu_fir_available() {
+        return;
+    }
+    let fir = Fir {
+        src: 3,
+        dst: 5,
+        width: 1,
+        count: 34,
+        weights: vec![[1., 0.5, 0.25, 0.125, 0.0625, 0., 0., 0.]; 5],
+    };
+    let input: Track = (0..20).map(|i| [i as f32, (3 * i + 1) as f32]).collect();
+    // As in inference, skip a complete prefix already computed on CUDA.
+    // A three-sample hop sometimes needs no new five-phase period.
+    for view in [View::Original, View::Swap, View::Invert] {
+        let mut full = vec![[0.; 2]; fir.count];
+        let mut parts = full.clone();
+        fir.prefetch(&view.pcm(&input), View::Original, &mut full, 5..fir.count);
+        for start in (5..fir.count).step_by(3) {
+            fir.prefetch(&input, view, &mut parts, start..start + 3);
+        }
+        assert_eq!(
+            bytemuck::cast_slice::<_, u32>(&parts),
+            bytemuck::cast_slice::<_, u32>(&full)
+        );
     }
 }
 
@@ -350,7 +391,12 @@ impl Gpu {
         }))
     }
 
-    pub fn prepare_input(&self, input: &[Frame], rate: usize) -> Result<(Track, Option<Fir>)> {
+    pub fn prepare_input(
+        &self,
+        input: &[Frame],
+        rate: usize,
+        view: View,
+    ) -> Result<(Track, Option<Fir>)> {
         let shape @ [src, dst, width, n] = Self::resample_shape(input.len(), rate, crate::RATE)?;
         let taps = self.sinc(src, dst, width)?;
         let mut data = vec![[0.; 2]; n];
@@ -361,17 +407,18 @@ impl Gpu {
             9600 | 12000 | 24000 | 48000 | 88200 | 96000 | 176400 | 192000 | 384000
         ) && n >= CPU_STREAM_FRAMES
         {
-            debug_assert!((WINDOW / 4).is_multiple_of(dst));
+            debug_assert!(WINDOW.is_multiple_of(dst));
             let prefix = WINDOW / dst * src + width;
             if self.cpu_fir(input.len(), src, dst, width)?
                 && self.dnn.fir_engine(prefix, src, dst, width) == Some(28)
             {
                 let fir = self.host_filter(&taps, shape)?;
-                self.gpu_resample(&input[..prefix], taps, &mut data[..WINDOW], shape)?;
+                let pcm = view.pcm(&input[..prefix]);
+                self.gpu_resample(&pcm, taps, &mut data[..WINDOW], shape)?;
                 return Ok((data, Some(fir)));
             }
         }
-        self.gpu_resample(input, taps, &mut data, shape)?;
+        self.gpu_resample(&view.pcm(input), taps, &mut data, shape)?;
         Ok((data, None))
     }
 
@@ -431,10 +478,13 @@ impl Gpu {
     }
 
     pub(super) fn stft(&self, sources: &Pcm) -> Result<(CudaSlice<float2>, Tensor)> {
-        let channels = sources.len() / WINDOW;
-        let n = channels * FRAMES * 2048;
-        let mut frames: Pcm = unsafe { self.stream.alloc(n)? };
-        launch!(self, "analysis", n.div_ceil(256), 256; sources, &mut frames, &(n as i32));
+        let inputs = sources.len() / WINDOW;
+        let initial = self.model == Model::Large && inputs == 2;
+        let channels = if initial { 4 } else { inputs };
+        let n = inputs * FRAMES * 2048;
+        let mut frames: Pcm = unsafe { self.stream.alloc(channels * FRAMES * 2048)? };
+        launch!(self, "analysis", n.div_ceil(256), 256;
+            sources, &mut frames, &(n as i32), &i32::from(initial));
         let bins = channels * FRAMES * FREQ;
         let mut spec = unsafe { self.stream.alloc(bins)? };
         self.analysis.exec_r2c(&frames, &mut spec)?;
@@ -450,6 +500,8 @@ impl Gpu {
         spec: &CudaSlice<float2>,
         decoded: Tensor,
         first_frame: usize,
+        mix: &Pcm,
+        last: bool,
     ) -> Result<Pcm> {
         let (kernel, d, inputs, outputs) = match self.model {
             Model::Small => ("mask_small", 128, 1, 4),
@@ -473,9 +525,18 @@ impl Gpu {
         drop(decoded);
         let mut frames = unsafe { self.stream.alloc::<f32>(outputs * 2 * FRAMES * 2048)? };
         self.synthesis.exec_c2r(&mut masked, &mut frames)?;
-        let n = outputs * WINDOW;
+        let n = if self.model == Model::Large && last {
+            WINDOW
+        } else {
+            outputs * WINDOW
+        };
         let mut out = unsafe { self.stream.alloc(2 * n)? };
-        launch!(self, "synthesis", n.div_ceil(256), 256; &frames, &mut out, &(n as i32));
+        if self.model == Model::Large {
+            launch!(self, "refine", WINDOW.div_ceil(256), 256;
+                &frames, mix, &mut out, &i32::from(last));
+        } else {
+            launch!(self, "synthesis", n.div_ceil(256), 256; &frames, &mut out, &(n as i32));
+        }
         Ok(out)
     }
 }
@@ -600,12 +661,11 @@ fn resample_bits() -> Result<()> {
             }
         }
         let y = if dst == crate::RATE {
-            let (mut y, fir) = gpu.prepare_input(&x, src)?;
+            let (mut y, fir) = gpu.prepare_input(&x, src, View::Original)?;
             if let Some(fir) = fir {
-                let mut start = WINDOW;
-                for part in y[WINDOW..].chunks_mut(WINDOW / 4) {
-                    fir.prefetch(&x, start, part);
-                    start += part.len();
+                let hop = WINDOW / 4 - 1;
+                for start in (WINDOW..y.len()).step_by(hop) {
+                    fir.prefetch(&x, View::Original, &mut y, start..start + hop);
                 }
             }
             y

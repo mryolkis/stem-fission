@@ -34,6 +34,7 @@ mod weights;
 
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 /// Torch Hub checkpoints directory, honoring `TORCH_HOME` and `XDG_CACHE_HOME`.
 pub use weights::default_dir as default_weights_dir;
@@ -136,6 +137,17 @@ impl Tta {
         .flatten()
     }
 
+    // Swapping can reproduce either the original (L = R) or the
+    // inverted input (L = -R). At most one adjacent pair can match,
+    // since negation changes the sign bit even on a silent sample.
+    fn repeated_view(self, input: &[Frame]) -> Option<(View, View)> {
+        self.views().zip(self.views().skip(1)).find(|&(a, b)| {
+            input
+                .iter()
+                .all(|&x| a.apply(x).map(f32::to_bits) == b.apply(x).map(f32::to_bits))
+        })
+    }
+
     /// Number of input variants, including the original once and one per enabled transform.
     pub fn count(self) -> usize {
         self.views().count()
@@ -156,6 +168,15 @@ impl View {
             Self::Original => [l, r],
             Self::Swap => [r, l],
             Self::Invert => [-l, -r],
+        }
+    }
+
+    // Apply TTA only to the input span needed by this resampling call.
+    fn pcm(self, input: &[Frame]) -> Cow<'_, [Frame]> {
+        if self == Self::Original {
+            Cow::Borrowed(input)
+        } else {
+            Cow::Owned(input.iter().map(|&s| self.apply(s)).collect())
         }
     }
 }
@@ -363,65 +384,33 @@ impl Separator {
             "Expected non-empty PCM with a positive sample rate"
         );
         ensure!(finite(input), "Non-finite PCM input");
-        let tta = self.inference.tta;
-        let views = tta.count();
-        if views == 1 {
-            return self.infer_once(input, sample_rate, report, write);
-        }
-
-        let mut sums = vec![vec![[0.; 2]; input.len()]; self.stems.len()];
-        let mut transformed = Vec::with_capacity(input.len());
-        for (index, view) in tta.views().enumerate() {
-            let pcm = if view == View::Original {
-                input
-            } else {
-                transformed.clear();
-                transformed.extend(input.iter().map(|&s| view.apply(s)));
-                &transformed
-            };
-            let mut progress = |event| match event {
-                Progress::Chunk { done: 0, .. } if index != 0 => Ok(()),
-                Progress::Chunk { done, total } => report(Progress::Chunk {
-                    done: index * total + done,
-                    total: views * total,
-                }),
-                event => report(event),
-            };
-            self.infer_once(pcm, sample_rate, &mut progress, |i, span, track| {
-                let samples = &track[..span.len()];
-                for (sum, &sample) in sums[i][span].iter_mut().zip(samples) {
-                    let [l, r] = view.apply(sample);
-                    sum[0] += l;
-                    sum[1] += r;
-                }
-                Ok(())
-            })?;
-        }
-        for (i, track) in sums.iter_mut().enumerate() {
-            for x in track.as_flattened_mut() {
-                *x /= views as f32;
-            }
-            ensure!(finite(track), "Non-finite model output");
-            write(i, 0..input.len(), track)?;
-        }
-        Ok(())
-    }
-
-    fn infer_once(
-        &self,
-        input: &[Frame],
-        sample_rate: u32,
-        report: &mut Report<'_>,
-        mut write: impl FnMut(usize, std::ops::Range<usize>, &mut Track) -> Result<()>,
-    ) -> Result<()> {
         let rate = sample_rate as usize;
         let native = rate == RATE;
-        let (mut converted, input_fir) = if native {
-            (Vec::new(), None)
+        // Interleave variants of the same window. Their encoder inputs can
+        // be compared without keeping a recording's worth of activations.
+        let tta = self.inference.tta;
+        let views = tta.count();
+        let repeated = tta.repeated_view(input);
+        let mut inputs = Vec::new();
+        for view in tta.views() {
+            if repeated.is_some_and(|(_, second)| second == view) {
+                continue;
+            }
+            // Native PCM only needs a transformed window. For other rates
+            // keep the transform before the FIR, including its zero padding.
+            let (converted, prefetch) = if native {
+                (Vec::new(), None)
+            } else {
+                self.gpu.prepare_input(input, rate, view)?
+            };
+            inputs.push((view, converted, prefetch));
+        }
+        let runs = inputs.len();
+        let frames = if native {
+            input.len()
         } else {
-            self.gpu.prepare_input(input, rate)?
+            inputs[0].1.len()
         };
-        let frames = if native { input.len() } else { converted.len() };
         let extend = self.model != Model::Dereverb;
         let hop = self.inference.hop;
         let (padding, starts) = windows(frames, extend, hop);
@@ -442,8 +431,14 @@ impl Separator {
         } else {
             output_fir.as_ref().map_or(frames, |f| f.capacity())
         };
-        let mut estimates = self.gpu.estimates(capacity, &self.stems, device_fir)?;
-        let mut resampled: Output = estimates
+        let mut estimates = (0..runs)
+            .map(|_| {
+                self.gpu
+                    .estimates(capacity, &self.stems, device_fir.as_ref())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut sums = vec![Track::new(); self.stems.len()];
+        let mut resampled: Output = estimates[0]
             .tracks
             .iter()
             .map(|(s, _)| (*s, Vec::new()))
@@ -452,7 +447,12 @@ impl Separator {
         let mut written = 0;
         // read counts downloaded frames, written counts frames at the input
         // rate. Only the fallback needs a complete unresampled recording.
-        let mut emit = |tracks: &mut Output, read: usize, last: bool| -> Result<usize> {
+        let mut emit = |index: usize,
+                        view: View,
+                        tracks: &mut Output,
+                        read: usize,
+                        last: bool|
+         -> Result<usize> {
             let mut end = read;
             let mut dest = 0;
             let data = if let Some(fir) = &output_fir {
@@ -497,7 +497,7 @@ impl Separator {
             let n = end - written;
             if n > 0 {
                 let mut extra = if rest.is_some() {
-                    residual(&input[written..end], data)?
+                    residual(&input[written..end], view, data)?
                 } else {
                     Vec::new()
                 };
@@ -511,70 +511,111 @@ impl Separator {
                             .context("Missing stem")?
                             .1
                     };
-                    write(i, written..end, pcm)?;
+                    if views == 1 {
+                        write(i, written..end, pcm)?;
+                        continue;
+                    }
+                    // Every variant emits the same span. Add the inverse
+                    // transforms in input order, starting at positive zero.
+                    let sum = &mut sums[i];
+                    if index == 0 {
+                        sum.clear();
+                        sum.resize(n, [0.; 2]);
+                    }
+                    let again = repeated.filter(|&(first, _)| first == view);
+                    for (dst, &sample) in sum.iter_mut().zip(&pcm[..n]) {
+                        let [l, r] = view.apply(sample);
+                        dst[0] += l;
+                        dst[1] += r;
+                        // Identical inputs share a prediction. Each term
+                        // still needs its own inverse before averaging.
+                        if let Some((_, second)) = again {
+                            let [l, r] = second.apply(sample);
+                            dst[0] += l;
+                            dst[1] += r;
+                        }
+                    }
+                    if index + 1 == runs {
+                        for x in sum.as_flattened_mut() {
+                            *x /= views as f32;
+                        }
+                        ensure!(finite(sum), "Non-finite model output");
+                        write(i, written..end, sum)?;
+                    }
                 }
-                written = end;
+                if index + 1 == runs {
+                    written = end;
+                }
             }
             Ok(dest)
         };
 
         let mut read = 0;
         let mut scratch = Vec::new();
-        report(Progress::Chunk {
-            done: 0,
-            total: starts.len(),
-        })?;
+        let total = starts.len() * views;
+        report(Progress::Chunk { done: 0, total })?;
+        let mut done = 0;
         for (i, &start) in starts.iter().enumerate() {
             let window = Window::new(start, starts.get(i + 1).copied(), frames, padding);
-            let mix = if native { input } else { &converted };
-            let valid = window.valid;
-            let left = start + window.src.start;
-            let right = start + window.src.end;
-            let dst = left - padding..right - padding;
-            let end = start + valid;
-            // Interior windows are already contiguous in the input.
-            let chunk = if dst.len() == WINDOW {
-                &mix[dst]
-            } else {
-                scratch.clear();
-                scratch.reserve(WINDOW);
-                scratch.extend((start..left).map(|t| mix[padding - t]));
-                scratch.extend_from_slice(&mix[dst]);
-                scratch.extend((right..end).map(|t| mix[2 * frames - 2 - (t - padding)]));
-                if extend && valid > WINDOW / 2 {
-                    // Reflect without repeating the last sample.
-                    let stop = valid - 1;
-                    scratch.extend_from_within(stop - (WINDOW - valid)..stop);
-                    scratch[valid..].reverse();
-                } else {
-                    scratch.resize(WINDOW, [0.; 2]);
+            let mut begin = |view, converted: &[Frame], previous| {
+                // A recording can end one sample past a hop. That last
+                // window has zero weight at its only real sample, even
+                // with reflected padding. Still flush the preceding sum
+                // and report each pass through the silent-window path.
+                if !window.first && window.src.end == 1 && self.inference.fade() != 0 {
+                    return Ok(None);
                 }
-                &scratch
+                let (mix, transform) = if native {
+                    (input, view)
+                } else {
+                    (converted, View::Original)
+                };
+                let chunk = window.chunk(mix, transform, start, padding, extend, &mut scratch);
+                self.gpu.begin(chunk, window.valid, runs > 1, previous)
             };
-            // Queue the input upload and encoder on the private stream.
-            // Prepare the next hop and consume the previous download
-            // while that work runs. No worker survives a progress callback.
-            let encoded = self.gpu.begin(chunk, valid)?;
-            if let Some(fir) = &input_fir {
-                let ready = (start + WINDOW).min(frames);
-                let end = (ready + window.hop.unwrap_or(0)).min(frames);
-                fir.prefetch(input, ready, &mut converted[ready..end]);
+            // Later variants may reuse the first variant's encoder result.
+            // Use that interval to prepare every view's next input and
+            // finish the preceding downloads, all at the same FIR phase.
+            let mut encoded = begin(inputs[0].0, &inputs[0].1, None)?;
+            let mut dest = 0;
+            for (j, ((view, converted, prefetch), state)) in
+                inputs.iter_mut().zip(&mut estimates).enumerate()
+            {
+                if let Some(fir) = prefetch {
+                    let ready = (start + WINDOW).min(frames);
+                    let end = (ready + window.hop.unwrap_or(0)).min(frames);
+                    fir.prefetch(input, *view, converted, ready..end);
+                }
+                let offset = emit(j, *view, &mut state.tracks, read, false)?;
+                debug_assert!(j == 0 || dest == offset);
+                dest = offset;
             }
-            let dest = emit(&mut estimates.tracks, read, false)?;
-            read = self.gpu.run(
-                encoded,
-                window,
-                self.inference,
-                &mut estimates,
-                dest,
-                report,
-            )?;
-            report(Progress::Chunk {
-                done: i + 1,
-                total: starts.len(),
-            })?;
+            for (j, ((view, converted, _), state)) in inputs.iter().zip(&mut estimates).enumerate()
+            {
+                if j != 0 {
+                    encoded = begin(*view, converted, encoded)?;
+                }
+                read = self.gpu.run(
+                    encoded.as_ref(),
+                    &window,
+                    self.inference,
+                    state,
+                    dest,
+                    report,
+                )?;
+                done += 1;
+                report(Progress::Chunk { done, total })?;
+                if repeated.is_some_and(|(first, _)| first == *view) {
+                    self.gpu
+                        .report_reused_passes(self.inference.passes, report)?;
+                    done += 1;
+                    report(Progress::Chunk { done, total })?;
+                }
+            }
         }
-        emit(&mut estimates.tracks, read, true)?;
+        for (j, ((view, ..), state)) in inputs.iter().zip(&mut estimates).enumerate() {
+            emit(j, *view, &mut state.tracks, read, true)?;
+        }
         Ok(())
     }
 
@@ -674,6 +715,44 @@ impl Window {
             last: end == length,
         }
     }
+
+    fn chunk<'a>(
+        &self,
+        mix: &'a [Frame],
+        view: View,
+        start: usize,
+        pad: usize,
+        extend: bool,
+        scratch: &'a mut Track,
+    ) -> &'a [Frame] {
+        let left = start + self.src.start;
+        let right = start + self.src.end;
+        let dst = left - pad..right - pad;
+        if dst.len() == WINDOW && view == View::Original {
+            return &mix[dst];
+        }
+        scratch.clear();
+        scratch.reserve(WINDOW);
+        scratch.extend((start..left).map(|t| mix[pad - t]));
+        scratch.extend_from_slice(&mix[dst]);
+        scratch.extend((right..start + self.valid).map(|t| mix[2 * mix.len() - 2 - (t - pad)]));
+        // Transform before padding so a polarity inversion keeps the same
+        // positive zero tail as a separately processed recording.
+        if view != View::Original {
+            for x in &mut *scratch {
+                *x = view.apply(*x);
+            }
+        }
+        if extend && self.valid > WINDOW / 2 {
+            // Reflect without repeating the last sample.
+            let stop = self.valid - 1;
+            scratch.extend_from_within(stop - (WINDOW - self.valid)..stop);
+            scratch[self.valid..].reverse();
+        } else {
+            scratch.resize(WINDOW, [0.; 2]);
+        }
+        scratch
+    }
 }
 
 // Run the first span on the caller, avoiding worker startup for short
@@ -709,7 +788,7 @@ fn finite(pcm: &[Frame]) -> bool {
     })
 }
 
-fn residual(input: &[Frame], tracks: &Output) -> Result<Track> {
+fn residual(input: &[Frame], view: View, tracks: &Output) -> Result<Track> {
     ensure!(matches!(tracks.len(), 1 | 3), "Missing residual stems");
     let mut result = vec![[0.; 2]; input.len()];
     let block = input.len().div_ceil(4).max(WINDOW);
@@ -722,6 +801,7 @@ fn residual(input: &[Frame], tracks: &Output) -> Result<Track> {
         let mut ok = true;
         if tracks.len() == 1 {
             for ((y, x), v) in pairs {
+                let x = view.apply(*x);
                 for c in 0..2 {
                     ok &= v[c].is_finite();
                     y[c] = x[c] - v[c];
@@ -729,6 +809,7 @@ fn residual(input: &[Frame], tracks: &Output) -> Result<Track> {
             }
         } else {
             for ((((y, x), v), d), b) in pairs.zip(src(1)).zip(src(2)) {
+                let x = view.apply(*x);
                 for c in 0..2 {
                     ok &= v[c].is_finite() & d[c].is_finite() & b[c].is_finite();
                     y[c] = x[c] - (v[c] + d[c] + b[c]);
@@ -869,6 +950,54 @@ mod tests {
     }
 
     #[test]
+    fn tta_shares_only_bit_identical_views() {
+        let both = Tta {
+            swap: true,
+            polarity: true,
+        };
+        let side = [[0., -0.], [0.25, -0.25]];
+        assert!(matches!(
+            both.repeated_view(&side),
+            Some((View::Swap, View::Invert))
+        ));
+        let mono = [[-0.; 2], [0.25; 2]];
+        assert!(matches!(
+            both.repeated_view(&mono),
+            Some((View::Original, View::Swap))
+        ));
+        assert!(both.repeated_view(&[[0., 0.], side[1]]).is_none());
+        assert!(both.repeated_view(&[[0., -0.], mono[1]]).is_none());
+        assert!(
+            Tta {
+                swap: false,
+                ..both
+            }
+            .repeated_view(&side)
+            .is_none()
+        );
+        assert!(
+            Tta {
+                polarity: false,
+                ..both
+            }
+            .repeated_view(&side)
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn tta_inverts_real_samples_before_window_padding() {
+        let input = [[0., -0.], [1., -2.]];
+        let window = Window::new(0, None, input.len(), 0);
+        let mut scratch = Vec::new();
+        let chunk = window.chunk(&input, View::Invert, 0, 0, true, &mut scratch);
+        assert_eq!(chunk.len(), WINDOW);
+        assert_eq!(chunk[0].map(f32::to_bits), [(-0.0f32).to_bits(), 0]);
+        assert_eq!(chunk[1], [-1., 2.]);
+        assert!(chunk[2..].as_flattened().iter().all(|v| v.to_bits() == 0));
+    }
+
+    #[test]
     fn last_window_and_reflection_boundary() {
         let half = WINDOW / 2;
         assert_eq!(windows(WINDOW, true, half), (0, vec![0, half]));
@@ -990,7 +1119,7 @@ mod tests {
             (Drums, vec![[-1e12, 0.]; n]),
             (Bass, vec![[1., 0.]; n]),
         ];
-        let out = residual(&input, &tracks)?;
+        let out = residual(&input, View::Original, &tracks)?;
         assert!(
             out.iter()
                 .all(|p| p.map(f32::to_bits) == [0, (-0f32).to_bits()])
@@ -998,7 +1127,7 @@ mod tests {
         for i in [0, n / 2, n - 1] {
             tracks[2].1[i][1] = f32::NAN;
             assert!(!finite(&tracks[2].1));
-            assert!(residual(&input, &tracks).is_err());
+            assert!(residual(&input, View::Original, &tracks).is_err());
             tracks[2].1[i][1] = 0.;
         }
         Ok(())

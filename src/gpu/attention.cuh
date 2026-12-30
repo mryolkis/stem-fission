@@ -1,7 +1,6 @@
 // Each CTA handles 64 axial/audio or 128 spectral queries. K/V tiles
 // are shared across warps. The key tile and the ordered sum of its 32-key
-// subtiles follow the CUTLASS memory-efficient attention used by PyTorch. QK^T and P*V both use native
-// Ampere/Ada BF16 tensor cores.
+// subtiles follow the CUTLASS memory-efficient attention used by PyTorch.
 __device__ __forceinline__ void mma(float *c, const uint32_t *a, const uint32_t *b) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                  "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
@@ -12,8 +11,10 @@ __device__ __forceinline__ uint32_t smem(const void *p) {
     return static_cast<uint32_t>(__cvta_generic_to_shared(p));
 }
 template <int P> __device__ __forceinline__ int offset(int row, int col) {
-    // XOR within each 16-byte stripe to avoid bank conflicts on ldmatrix.
-    return row * P + (P == 80 ? col ^ ((row & 4) * 2) : (col ^ ((row * 8) & (P - 1))));
+    // Place the eight 16-byte stripes read by ldmatrix in distinct banks.
+    // With pitch 32, adjacent rows already select different half-banks.
+    int stripe = P == 80 ? (row & 4) * 2 : ((P == 32 ? row / 2 : row) * 8) & (P - 1);
+    return row * P + (col ^ stripe);
 }
 // Pack a 64-key tile as four runs of 16 coefficients in MMA lane
 // order. Missing keys get a -infinity bias, hence zero probability.
@@ -29,12 +30,15 @@ KERNEL pack_attention_bias(const B *src, B2 *dest, int keys, int pairs) {
     dest[i] = __halves2bfloat162(col < keys ? src[base] : pad, col + 1 < keys ? src[base + 1] : pad);
 }
 
-template <int D, bool SPECTRAL, bool Values = false>
+template <int D, bool SPECTRAL, bool Split, bool Values = false>
 __device__ __forceinline__ void stage(B *shared, const B *src, int begin, int len, int step) {
     constexpr int K = D == 80 ? 128 : 64;
     constexpr int P = (D + 15) / 16 * 16;
+    constexpr int threads = SPECTRAL ? 256 : 128;
+    static_assert(K * P % (8 * threads) == 0);
 #pragma unroll
-    for (int i = threadIdx.x; i < K * P / 8; i += (SPECTRAL ? 256 : 128)) {
+    for (int j = 0; j < K * P / 8; j += threads) {
+        int i = j + threadIdx.x;
         int row = i / (P / 8), col = (i % (P / 8)) * 8;
         int valid = (row + begin < len && col < D) ? 16 : 0;
         int idx = (row + begin) * step + col;
@@ -42,7 +46,7 @@ __device__ __forceinline__ void stage(B *shared, const B *src, int begin, int le
         if constexpr (!Values)
             asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(smem(shared + dest)),
                          "l"(src + idx), "r"(valid));
-        if constexpr (Values || D != 80)
+        if constexpr (Values || !Split)
             asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(smem(shared + K * P + dest)),
                          "l"(src + idx + (SPECTRAL ? D : len * D)), "r"(valid));
     }
@@ -55,7 +59,11 @@ __device__ __forceinline__ void attention(const B *q, const B *kv, const B *bias
                                           int have_gain) {
     constexpr int K = D == 80 ? 128 : 64;
     constexpr int P = (D + 15) / 16 * 16;
-    __shared__ __align__(16) B tiles[D == 80 ? 1 : 2][2 * K * P];
+    // The 128-key audio tile occupies 40 KiB. Share a single buffer
+    // between steps here and for biased band attention, where keeping
+    // more blocks resident helps hide the extra bias loads.
+    constexpr bool split = D == 80 || (GATED && BIAS);
+    __shared__ __align__(16) B tiles[split ? 1 : 2][2 * K * P];
     const int lane = threadIdx.x % 32, group = lane / 4, pair = (lane % 4) * 2;
     constexpr int Q = SPECTRAL ? 128 : 64;
     const int blocks = (nq + Q - 1) / Q, bh = blockIdx.x / blocks, h = bh % heads, batch = bh / heads;
@@ -65,7 +73,7 @@ __device__ __forceinline__ void attention(const B *q, const B *kv, const B *bias
     q += SPECTRAL ? h * nq * D : bh * 3 * nk * D;
     kv += SPECTRAL ? (batch * nk * heads + h) * 2 * D : (bh * 3 + 1) * nk * D;
     const int step = SPECTRAL ? heads * 2 * D : D;
-    stage<D, SPECTRAL>(tiles[0], kv, 0, nk, step);
+    stage<D, SPECTRAL, split>(tiles[0], kv, 0, nk, step);
     uint32_t a[P / 16][4];
 #pragma unroll
     for (int k = 0; k < P / 16; k++) {
@@ -77,19 +85,18 @@ __device__ __forceinline__ void attention(const B *q, const B *kv, const B *bias
     }
     float acc[P / 8][4] = {}, maximum[2] = {-__int_as_float(0x7f800000), -__int_as_float(0x7f800000)},
                   sum[2] = {};
-#pragma unroll(GATED ? 2 : 1)
+#pragma unroll 1
     for (int base = 0; base < nk; base += K) {
         asm volatile("cp.async.wait_group 0;");
         __syncthreads();
         // While MMA consumes one tile, asynchronously fill the other.
-        int buffer = D == 80 ? 0 : (base / K) & 1;
+        int buffer = split ? 0 : (base / K) & 1;
         const B *tile = tiles[buffer];
-        // The 128-key audio tile occupies 40 KiB. Load V while computing
-        // QK, then prefetch the next K while using V, in the same buffer.
-        if constexpr (D == 80)
-            stage<D, SPECTRAL, true>(tiles[0], kv, base, nk, step);
+        // With one buffer, load V during QK, then the next K during PV.
+        if constexpr (split)
+            stage<D, SPECTRAL, split, true>(tiles[0], kv, base, nk, step);
         else if (base + K < nk)
-            stage<D, SPECTRAL>(tiles[1 - buffer], kv, base + K, nk, step);
+            stage<D, SPECTRAL, split>(tiles[1 - buffer], kv, base + K, nk, step);
         // Whole query warps in a partial tile can skip the math. All
         // warps still take part in the next asynchronous load and barrier.
         if ((SPECTRAL || (GATED && !BIAS)) && r0 - group >= nq)
@@ -120,11 +127,11 @@ __device__ __forceinline__ void attention(const B *q, const B *kv, const B *bias
                 }
             }
         }
-        if constexpr (D == 80) {
+        if constexpr (split) {
             asm volatile("cp.async.wait_group 0;");
             __syncthreads();
             if (base + K < nk)
-                stage<D, SPECTRAL>(tiles[0], kv, base + K, nk, step);
+                stage<D, SPECTRAL, split>(tiles[0], kv, base + K, nk, step);
         }
         // Only the last tile can contain missing keys. Give them
         // zero probability before applying the positive log2 scale.
@@ -220,8 +227,8 @@ __device__ __forceinline__ void attention(const B *q, const B *kv, const B *bias
     }
     // The last tile never launches another prefetch. Reuse the idle
     // buffer to transpose each warp's 16 rows into 16-byte vectors.
-    // For audio80 the final QK barrier already released the K half.
-    int scratch = D == 80 ? 0 : 1 - ((nk - 1) / K & 1);
+    // With one buffer the final QK barrier already released the K half.
+    int scratch = split ? 0 : 1 - ((nk - 1) / K & 1);
     B *packed = tiles[scratch] + (threadIdx.x / 32) * 16 * P;
 #pragma unroll
     for (int row = 0; row < 2; row++) {
@@ -235,7 +242,10 @@ __device__ __forceinline__ void attention(const B *q, const B *kv, const B *bias
     }
     __syncwarp();
 #pragma unroll
-    for (int i = lane; i < 16 * (D / 8); i += 32) {
+    for (int j = 0; j < 16 * (D / 8); j += 32) {
+        int i = j + lane;
+        if (i >= 16 * (D / 8))
+            break;
         int row = i / (D / 8), col = i % (D / 8) * 8;
         int r = r0 - group + row;
         if (r >= nq)

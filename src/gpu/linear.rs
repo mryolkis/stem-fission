@@ -250,7 +250,7 @@ impl Blas {
             let plan =
                 lt::get_matmul_algo_heuristic(self.handle, op.0, a.0, b.0, c.0, c.0, self.pref)?;
             // The algorithm is selected for the entire [n, k] projection.
-            // The spectral and feed-forward tiles retain that reduction order.
+            // The spectral tiles retain that reduction order.
             let (b, c) = if rows == n {
                 (b, c)
             } else {

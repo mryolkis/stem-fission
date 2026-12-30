@@ -4,20 +4,19 @@ impl Gpu {
     fn gated(&self, x: Tensor, d: usize) -> Result<Tensor> {
         let n = x.len() / 4;
         let mut y = self.tensor(2 * n)?;
-        launch!(self, "gated", n.div_ceil(256), 256; &x, &mut y, &((d / 2) as i32), &(n as i32));
+        launch!(self, "gated", n.div_ceil(256), 256; &x, &mut y, &((d / 2) as i32), &(n as i32), &self.silu);
         Ok(y)
     }
 
-    pub(super) fn encode(&self, mix: &Pcm, valid: usize, channel: i32) -> Result<Tensor> {
+    pub(super) fn encode(&self, mel: &Tensor, valid: usize) -> Result<Tensor> {
         let w = &self.encoder;
         let (d, layers) = if self.model == Model::Small {
             (1024, 25)
         } else {
             (1280, 33)
         };
-        let mel = self.patches(mix, valid, channel)?;
         let patches = self.convolution(
-            &mel,
+            mel,
             &w["patch_embedding.weight"],
             [1, 1, mel.len() / 128, 128],
             [4, 16],

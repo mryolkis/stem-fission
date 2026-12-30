@@ -1,20 +1,23 @@
-// A time group spans 64 adjacent bands of every frame. Its rows
-// remain in frame-major order in the input, gate, and attention output.
+// Each time projection covers half of the bands in every frame. The
+// input, gate, and attention output keep their full frame-major stride.
+template <int D> constexpr int time_bands = D == 512 ? 128 : 64;
+
 template <int D, bool Time> __device__ __forceinline__ int input_row(int row) {
     if constexpr (Time)
-        return row / 64 * (D == 512 ? 256 : 128) + row % 64;
+        return row / time_bands<D> * (2 * time_bands<D>) + row % time_bands<D>;
     return row;
 }
-// Four 32 x 64 warp tiles. Stack them along rows for the separator.
-// In the encoder, arrange them 2 x 2 to fit 1600 tokens exactly.
-// Reuse the two buffers for the output shuffle after the last MMA.
-// The gated layers take 32 value columns and their 32 matching gates.
+
 // The last CTA for each group of 128 tokens computes only the six or
 // eight head gates. It reuses the same input tile from L2 as Q, K and V.
 template <int D, bool Time>
 __device__ __forceinline__ void q_gate(const B *x, const B *w, const B *bias, B *out, int remaining) {
     constexpr int heads = D / 64;
     int lane = threadIdx.x % 32, warp = threadIdx.x / 32, pair = lane % 4 * 2;
+    // Sequences contain whole groups of 64 tokens, including the time
+    // tail. No warp straddles the last valid row.
+    if (warp * 32 >= remaining)
+        return;
     float g[2][4] = {};
 
 #pragma unroll 4
@@ -30,9 +33,8 @@ __device__ __forceinline__ void q_gate(const B *x, const B *w, const B *bias, B 
 #pragma unroll
             for (int l = 0; l < 4; l++) {
                 int r = warp * 32 + lane / 4 + j * 16 + (l & 1) * 8;
-                a[l] = r < remaining ? *reinterpret_cast<const uint32_t *>(x + input_row<D, Time>(r) * D + k +
-                                                                           pair + l / 2 * 8)
-                                     : 0;
+                int c = k + pair + l / 2 * 8;
+                a[l] = *reinterpret_cast<const uint32_t *>(x + input_row<D, Time>(r) * D + c);
             }
             mma(g[j], a, b);
         }
@@ -43,8 +45,6 @@ __device__ __forceinline__ void q_gate(const B *x, const B *w, const B *bias, B 
 #pragma unroll
     for (int i = 0; i < 4; i++) {
         int r = warp * 32 + (lane / 4) + i * 8;
-        if (r >= remaining)
-            return;
         float *a = g[i / 2] + i % 2 * 2;
         *reinterpret_cast<uint32_t *>(out + input_row<D, Time>(r) * heads + pair) =
             pack(sigmoid(f(B(a[0] + b.x))), sigmoid(f(B(a[1] + b.y))));
@@ -65,25 +65,24 @@ __device__ __forceinline__ const B *patch(const B *x, const B *w, int k, int sta
     return row < 64 ? x + (t * width + bin) * C + channel : w + (row - 64) * C * 9 + k;
 }
 
-enum class Post { Rotary, Gelu, Spectral, Conv, Residual, EncoderQkv, EncoderFf, Bands };
+enum class Post { Rotary, Conv, EncoderQkv, EncoderFf, Bands };
 
-template <int D, int Gate, bool Time, bool Bands>
+template <int D, int Gate, bool Time, Post P, int Height>
 __device__ __forceinline__ void load_tile(B *tile, const B *x, const B *w, int k, int start, int rows) {
 #pragma unroll
     for (int j = 0; j < 6; j++) {
         int r = threadIdx.x / 4 + 32 * j, c = (threadIdx.x % 4) * 8;
         const B *s;
         int valid;
-        if constexpr (Bands) {
+        if constexpr (P == Post::Bands) {
             int frames = rows / (D == 9 * 128 ? 128 : 256);
             s = patch<D / 9>(x, w, k, start, r, frames, valid);
         } else {
-            constexpr int height = D >= 1024 ? 64 : 128;
-            int wc = r - height;
+            int wc = r - Height;
             if constexpr (Gate)
                 wc = wc / 64 * 32 + wc % 32 + (j % 2 ? Gate : 0);
-            s = (r < height ? x + input_row<D, Time>(r) * D : w + wc * D) + k;
-            valid = (r >= height || r < rows - start) ? 16 : 0;
+            s = (r < Height ? x + input_row<D, Time>(r) * D : w + wc * D) + k;
+            valid = (P == Post::Rotary || r >= Height || r < rows - start) ? 16 : 0;
         }
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(smem(tile + offset<32>(r, c))),
                      "l"(s + c), "r"(valid));
@@ -91,37 +90,49 @@ __device__ __forceinline__ void load_tile(B *tile, const B *x, const B *w, int k
     asm volatile("cp.async.commit_group;");
 }
 
+// Four 32 x 64 warp tiles. Only the temporal convolution stacks all
+// four along rows. The other projections use a 2 x 2 layout. Reuse
+// the input buffers for the output shuffle after the last MMA.
 template <int D, Post P, bool Time = false>
 __device__ __forceinline__ void project(const B *x, const B *weight, const B *bias, B *out, int rows,
-                                        const B *__restrict__ gelu = nullptr, const float2 *table = nullptr,
+                                        const B *activation = nullptr, const float2 *table = nullptr,
                                         int n = 0, const B *gate_weight = nullptr, B *head_gate = nullptr,
                                         int first = 0, int end = 0) {
-    constexpr int gate = P == Post::EncoderFf ? 4 * D : P == Post::Spectral ? 2 * D : P == Post::Conv ? D : 0;
-    constexpr int parts = D >= 1024 ? 2 : 1, height = 128 / parts;
+    constexpr int gate = P == Post::EncoderFf ? 4 * D : P == Post::Conv ? D : 0;
+    constexpr bool axial = P == Post::Rotary;
+    constexpr int parts = P == Post::Conv ? 1 : 2, height = 128 / parts;
     constexpr int warp_width = gate ? 32 : 64, width = parts * warp_width;
-    constexpr bool rotate = P == Post::Rotary || P == Post::EncoderQkv;
+    constexpr bool rotate = axial || P == Post::EncoderQkv;
     constexpr bool bands = P == Post::Bands;
-    constexpr int columns = bands ? (D == 9 * 128 ? 384 : 512)
-                                  : gate ? gate : P == Post::Residual ? D / 2 : (rotate ? 3 : 4) * D;
-    constexpr int blocks = columns / width + (P == Post::Rotary);
+    constexpr int columns = bands ? (D == 9 * 128 ? 384 : 512) : gate ? gate : 3 * D;
+    constexpr int blocks = axial ? 3 * D / 64 + 1 : columns / width;
     __shared__ __align__(16) B tiles[2][192 * 32];
-    int row = blockIdx.x / blocks * height, col = blockIdx.x % blocks;
+    int row = blockIdx.x / blocks * (axial ? 128 : height), col = blockIdx.x % blocks;
     int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     int wr = warp / parts * 32, wc = warp % parts * 64;
-    if constexpr (!bands)
-        x += input_row<D, Time>(row) * D;
-    if constexpr (P == Post::Rotary) {
-        // A time tile spans two frames. Keep K and V for the whole
+    if constexpr (axial) {
+        // A time tile spans one or two frames. Keep K and V for the whole
         // sequence but skip Q and gates outside the last layer's crop.
         if (Time && (col < D / 64 || col == blocks - 1) && (row + 128 <= first || row >= end))
             return;
         if (col == blocks - 1) {
-            q_gate<D, Time>(x, gate_weight, bias, head_gate + input_row<D, Time>(row) * (D / 64), rows - row);
+            int start = input_row<D, Time>(row);
+            q_gate<D, Time>(x + start * D, gate_weight, bias, head_gate + start * (D / 64), rows - row);
             return;
         }
+        // Two adjacent blocks share 128 rows with the same gate block.
+        // Each projects a different half of the rows for two heads.
+        row += col % 2 * height;
+        col /= 2;
+        if (row >= rows)
+            return;
+        if constexpr (!Time)
+            n = 2 * time_bands<D>;
     }
+    if constexpr (!bands)
+        x += input_row<D, Time>(row) * D;
     weight += col * width * D;
-    load_tile<D, gate, Time, bands>(tiles[0], x, weight, 0, row, rows);
+    load_tile<D, gate, Time, P, height>(tiles[0], x, weight, 0, row, rows);
     float acc[2][8][4] = {};
 #pragma unroll 2
     for (int k = 0; k < D; k += 32) {
@@ -129,7 +140,7 @@ __device__ __forceinline__ void project(const B *x, const B *weight, const B *bi
         asm volatile("cp.async.wait_group 0;");
         __syncthreads();
         if (k + 32 < D)
-            load_tile<D, gate, Time, bands>(tiles[1 - p], x, weight, k + 32, row, rows);
+            load_tile<D, gate, Time, P, height>(tiles[1 - p], x, weight, k + 32, row, rows);
 #pragma unroll
         for (int t = 0; t < 32; t += 16) {
             uint32_t a[2][4];
@@ -158,7 +169,7 @@ __device__ __forceinline__ void project(const B *x, const B *weight, const B *bi
     }
 
     [[maybe_unused]] B2 biases[8];
-    if constexpr (P != Post::Rotary && !bands) {
+    if constexpr (!axial && !bands) {
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             int c = warp % parts * warp_width + j * 8 + (gate && j >= 4 ? gate - 32 : 0);
@@ -174,49 +185,41 @@ __device__ __forceinline__ void project(const B *x, const B *weight, const B *bi
         for (int j = 0; j < warp_width / 8; j++) {
             const float *v = acc[i / 2][j] + i % 2 * 2;
             B2 pair;
-            if constexpr (P == Post::Rotary || bands) {
+            if constexpr (axial || bands) {
                 pair = __floats2bfloat162_rn(v[0], v[1]);
             } else {
                 float2 b = __bfloat1622float2(biases[j]);
-                B a, z;
-                // Bias rounds in the projection. The activation and the
-                // product have separate BF16 rounding points in SwiGLU.
-                if constexpr (P == Post::Gelu) {
-                    uint32_t indices = pack(v[0] + b.x, v[1] + b.y);
-                    a = gelu[indices & 0xffff];
-                    z = gelu[indices >> 16];
-                } else {
-                    a = B(v[0] + b.x);
-                    z = B(v[1] + b.y);
-                }
+                // Bias rounds in the projection, before the activation.
+                pair = __floats2bfloat162_rn(v[0] + b.x, v[1] + b.y);
                 if constexpr (gate) {
                     const float *u = acc[i / 2][j + 4] + i % 2 * 2;
                     float2 g = __bfloat1622float2(biases[j + 4]);
-                    float gx = f(B(u[0] + g.x)), gy = f(B(u[1] + g.y));
-                    if constexpr (P == Post::EncoderFf) {
-                        // The encoder puts the SiLU half first, the separator second.
-                        a = gx * f(B(silu(f(a))));
-                        z = gy * f(B(silu(f(z))));
-                    } else if constexpr (P == Post::Spectral) {
-                        a = f(a) * f(B(silu(gx)));
-                        z = f(z) * f(B(silu(gy)));
+                    B2 other = __floats2bfloat162_rn(u[0] + g.x, u[1] + g.y);
+                    if constexpr (P == Post::Conv) {
+                        // This sigmoid stays in FP32 through the product.
+                        float2 x = __bfloat1622float2(pair), y = __bfloat1622float2(other);
+                        pair = __floats2bfloat162_rn(x.x * sigmoid(y.x), x.y * sigmoid(y.y));
                     } else {
-                        a = f(a) * sigmoid(gx);
-                        z = f(z) * sigmoid(gy);
+                        pair = swiglu(pair, other, activation);
                     }
                 }
-                pair = __halves2bfloat162(a, z);
             }
             int c = warp % parts * warp_width + j * 8 + lane % 4 * 2;
             *reinterpret_cast<B2 *>(packed + offset<width>(r, c)) = pair;
         }
     }
-    __syncthreads();
+    // With one column of warps each warp owns 32 complete rows.
+    if constexpr (parts == 1)
+        __syncwarp();
+    else
+        __syncthreads();
 #pragma unroll
     for (int j = 0; j < warp_width / 8; j++) {
-        int r = j * (1024 / width) + threadIdx.x / (width / 8), token = row + r;
+        int r = parts == 1 ? wr + (j * 32 + lane) / (width / 8)
+                           : (j * 128 + threadIdx.x) / (width / 8);
+        int token = row + r;
         int c = threadIdx.x % (width / 8) * 8;
-        if (token >= rows)
+        if (!axial && token >= rows)
             break;
         union {
             uint4 v;
@@ -229,8 +232,8 @@ __device__ __forceinline__ void project(const B *x, const B *weight, const B *bi
             constexpr int heads = D / hd;
             int channel = col * width + c;
             int h = channel / hd % heads, kind = channel / D, local = channel % hd;
-            int seq = Time ? token % 64 : token / n;
-            int pos = Time ? token / 64 : token % n;
+            int seq = Time ? token % time_bands<D> : token / n;
+            int pos = Time ? token / time_bands<D> : token % n;
             if (kind < 2) {
 #pragma unroll
                 for (int i = 0; i < 4; i++) {
@@ -241,15 +244,7 @@ __device__ __forceinline__ void project(const B *x, const B *weight, const B *bi
             *reinterpret_cast<uint4 *>(out + (((seq * heads + h) * 3 + kind) * n + pos) * hd + local) =
                 data.v;
         } else {
-            auto dst = reinterpret_cast<uint4 *>(out + token * columns + col * width + c);
-            if constexpr (P == Post::Residual) {
-                decltype(data) x0;
-                x0.v = *dst;
-#pragma unroll
-                for (int i = 0; i < 4; i++)
-                    data.b[i] = __hadd2(data.b[i], x0.b[i]);
-            }
-            *dst = data.v;
+            *reinterpret_cast<uint4 *>(out + token * columns + col * width + c) = data.v;
         }
     }
 }
@@ -273,33 +268,15 @@ PROJECTION encoder_qkv1024(const B *x, const B *w, const B *b, B *out, int rows,
 PROJECTION encoder_qkv1280(const B *x, const B *w, const B *b, B *out, int rows, const float2 *table) {
     project<1280, Post::EncoderQkv>(x, w, b, out, rows, nullptr, table, rows);
 }
-PROJECTION encoder_ff1024(const B *x, const B *w, const B *b, B *out, int rows, const B *) {
-    project<1024, Post::EncoderFf>(x, w, b, out, rows);
+PROJECTION encoder_ff1024(const B *x, const B *w, const B *b, B *out, int rows, const B *act) {
+    project<1024, Post::EncoderFf>(x, w, b, out, rows, act);
 }
-PROJECTION encoder_ff1280(const B *x, const B *w, const B *b, B *out, int rows, const B *) {
-    project<1280, Post::EncoderFf>(x, w, b, out, rows);
+PROJECTION encoder_ff1280(const B *x, const B *w, const B *b, B *out, int rows, const B *act) {
+    project<1280, Post::EncoderFf>(x, w, b, out, rows, act);
 }
 
-PROJECTION ff384(const B *x, const B *w, const B *b, B *out, int rows, const B *gelu) {
-    project<384, Post::Gelu>(x, w, b, out, rows, gelu);
-}
-PROJECTION ff512(const B *x, const B *w, const B *b, B *out, int rows, const B *gelu) {
-    project<512, Post::Gelu>(x, w, b, out, rows, gelu);
-}
-PROJECTION spectral128(const B *x, const B *w, const B *b, B *out, int rows, const B *) {
-    project<128, Post::Spectral>(x, w, b, out, rows);
-}
-PROJECTION spectral192(const B *x, const B *w, const B *b, B *out, int rows, const B *) {
-    project<192, Post::Spectral>(x, w, b, out, rows);
-}
-PROJECTION spectral_out128(const B *x, const B *w, const B *b, B *out, int rows) {
-    project<256, Post::Residual>(x, w, b, out, rows);
-}
-PROJECTION spectral_out192(const B *x, const B *w, const B *b, B *out, int rows) {
-    project<384, Post::Residual>(x, w, b, out, rows);
-}
-PROJECTION conv384(const B *x, const B *w, const B *b, B *out, int rows, const B *) {
-    project<384, Post::Conv>(x, w, b, out, rows);
+PROJECTION conv384(const B *x, const B *w, const B *b, B *out, int rows, const B *act) {
+    project<384, Post::Conv>(x, w, b, out, rows, act);
 }
 PROJECTION bands384(const B *x, const B *w, B *out, int rows) {
     project<9 * 128, Post::Bands>(x, w, nullptr, out, rows);
@@ -341,6 +318,9 @@ KERNEL pack_output(const B *src, uint4 *packed, int d, int k) {
     if (i >= d * k / 8)
         return;
     int row = i / 32 % (d / 16) * 16 + (i % 32) / 4;
+    // Interleave 16 columns of the value and gate matrices.
+    if (k <= 192 && d == 4 * k)
+        row = row / 32 * 16 + row / 16 % 2 * (d / 2) + row % 16;
     int col = i / (2 * d) * 16 + i % 4 * 2;
     union {
         uint4 v;
@@ -349,7 +329,7 @@ KERNEL pack_output(const B *src, uint4 *packed, int d, int k) {
 #pragma unroll
     for (int j = 0; j < 8; j++) {
         int c = col + (j / 2 % 2) * 8 + j % 2;
-        if (k != d) {
+        if (d <= 192 && k > 2 * d) {
             // The archive stores nine adjacent taps per input channel.
             int group = d == 192 ? 32 : 64;
             int channel = c / (9 * group) * group + c % group;
@@ -360,7 +340,7 @@ KERNEL pack_output(const B *src, uint4 *packed, int d, int k) {
     packed[i] = tile.v;
 }
 
-enum class Output { Attention, Conv, Down, Up, Decoder };
+enum class Output { Attention, Down, Up, Decoder };
 
 // Three adjacent filter positions share the same 66-bin input strip.
 // The two guard bins also handle zero padding at the frequency edges.
@@ -390,7 +370,7 @@ template <int D, Output Op>
 __device__ __forceinline__ void output_norm(const B *x, const B *w, const B *bias, B *residual, const B *norm,
                                             B *out, int rows = 0, const B *extra = nullptr) {
     constexpr bool Decoder = Op == Output::Decoder, Down = Op == Output::Down;
-    constexpr bool Bias = Op == Output::Conv || Op == Output::Up;
+    constexpr bool Bias = Op == Output::Up;
     constexpr int M = D == 384 ? 32 : 64, N = D == 384 ? 32 : 16;
     constexpr int warps = D / N, groups = (D + 127) / 128;
     constexpr int G = D == 192 ? 32 : 64;
@@ -410,9 +390,8 @@ __device__ __forceinline__ void output_norm(const B *x, const B *w, const B *bia
             int i = j + threadIdx.x;
             int r = i / (D / 8), c = i % (D / 8) * 8;
             int dest = (c / 64) * M * 64 + offset<64>(r, c % 64);
-            int valid = D > 192 || row + r < rows ? 16 : 0;
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(smem(mem + dest)),
-                         "l"(x + i * 8), "r"(valid));
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                         :: "r"(smem(mem + dest)), "l"(x + i * 8));
         }
         asm volatile("cp.async.commit_group;");
     }
@@ -425,7 +404,7 @@ __device__ __forceinline__ void output_norm(const B *x, const B *w, const B *bia
             if (step + 1 < steps)
                 load_strip<D, G>(mem + (1 - step % 2) * 66 * G, x, step + 1, row, rows);
         }
-#pragma unroll(Decoder ? K / 16 : D <= 192 ? 4 : 8)
+#pragma unroll(Decoder ? K / 16 : 8)
         for (int k = 0; k < K; k += 16) {
             union {
                 uint4 v;
@@ -490,7 +469,7 @@ __device__ __forceinline__ void output_norm(const B *x, const B *w, const B *bia
 #pragma unroll
     for (int i = 0; i < (M + warps - 1) / warps; i++) {
         int r = warp + i * warps;
-        if (r >= M || (!Decoder && D <= 192 && row + r >= rows))
+        if (r >= M)
             break;
         Four u[groups];
 #pragma unroll
@@ -499,30 +478,28 @@ __device__ __forceinline__ void output_norm(const B *x, const B *w, const B *bia
             u[a].v = make_uint2(0, 0);
             if (c < D) {
                 u[a].v = *reinterpret_cast<const uint2 *>(mem + r * D + (c ^ ((r % 8) * 8)));
-                if constexpr (Decoder || D > 192) {
-                    Four x0;
-                    if constexpr (Op == Output::Up) {
-                        // The three skips have 2*n-1 time steps. Only odd
-                        // steps need the next row, which always exists.
-                        constexpr int step = 128 * D;
-                        int t = row / 128, p = t / 2 * step + (row % 128 + r) * D + c;
-                        x0.v = *reinterpret_cast<const uint2 *>(extra + p);
-                        if (t % 2) {
-                            Four right;
-                            right.v = *reinterpret_cast<const uint2 *>(extra + p + step);
+                Four x0;
+                if constexpr (Op == Output::Up) {
+                    // The three skips have 2*n-1 time steps. Only odd
+                    // steps need the next row, which always exists.
+                    constexpr int step = 128 * D;
+                    int t = row / 128, p = t / 2 * step + (row % 128 + r) * D + c;
+                    x0.v = *reinterpret_cast<const uint2 *>(extra + p);
+                    if (t % 2) {
+                        Four right;
+                        right.v = *reinterpret_cast<const uint2 *>(extra + p + step);
 #pragma unroll
-                            for (int j = 0; j < 2; j++)
-                                x0.h[j] = __hmul2(__hadd2(x0.h[j], right.h[j]), __float2bfloat162_rn(.5f));
-                        }
-                    } else {
-                        // Downsampling and the decoder round the matrix
-                        // product before the BF16 bias addition.
-                        const B *add = Decoder || Down ? bias + c : residual + r * D + c;
-                        x0.v = *reinterpret_cast<const uint2 *>(add);
+                        for (int j = 0; j < 2; j++)
+                            x0.h[j] = __hmul2(__hadd2(x0.h[j], right.h[j]), __float2bfloat162_rn(.5f));
                     }
-                    u[a].h[0] = __hadd2(x0.h[0], u[a].h[0]);
-                    u[a].h[1] = __hadd2(x0.h[1], u[a].h[1]);
+                } else {
+                    // Downsampling and the decoder round the matrix
+                    // product before the BF16 bias addition.
+                    const B *add = Decoder || Down ? bias + c : residual + r * D + c;
+                    x0.v = *reinterpret_cast<const uint2 *>(add);
                 }
+                u[a].h[0] = __hadd2(x0.h[0], u[a].h[0]);
+                u[a].h[1] = __hadd2(x0.h[1], u[a].h[1]);
                 if constexpr (!Decoder && !Down)
                     *reinterpret_cast<uint2 *>(residual + r * D + c) = u[a].v;
             }
@@ -548,15 +525,10 @@ __device__ __forceinline__ void output_norm(const B *x, const B *w, const B *bia
         }
     }
 }
-#define OUT_NORM(Name, D, Op)                                                                                \
-    KERNEL __launch_bounds__(D == 512 ? 1024 : 384, D == 512 ? 1 : 2) Name(                                 \
-        B *x, const B *w, const B *bias, B *residual, const B *norm) {                                       \
-        output_norm<D, Output::Op>(x, w, bias, residual, norm, x);                                           \
-    }
-OUT_NORM(att_out384, 384, Attention)
-OUT_NORM(att_out512, 512, Attention)
-OUT_NORM(conv_out384, 384, Conv)
-#undef OUT_NORM
+
+KERNEL __launch_bounds__(384, 2) att_out384(B *x, const B *w, B *residual, const B *norm) {
+    output_norm<384, Output::Attention>(x, w, nullptr, residual, norm, x);
+}
 
 KERNEL __launch_bounds__(384, 2) down_norm(B *x, const B *w, const B *bias, B *residual, const B *norm,
                                         const B *next) {
@@ -565,13 +537,6 @@ KERNEL __launch_bounds__(384, 2) down_norm(B *x, const B *w, const B *bias, B *r
 KERNEL __launch_bounds__(384, 2) upsample(B *x, const B *w, const B *bias, B *residual, const B *norm,
                                        const B *coarse) {
     output_norm<384, Output::Up>(x, w, bias, residual, norm, x, 0, coarse);
-}
-
-KERNEL __launch_bounds__(256, 2) spectral_norm128(B *x, const B *w, B *residual, const B *norm, int rows) {
-    output_norm<128, Output::Attention>(x, w, nullptr, residual, norm, x, rows);
-}
-KERNEL __launch_bounds__(384, 2) spectral_norm192(B *x, const B *w, B *residual, const B *norm, int rows) {
-    output_norm<192, Output::Attention>(x, w, nullptr, residual, norm, x, rows);
 }
 
 KERNEL __launch_bounds__(256, 2) decoder128(const B *x, const B *w, const B *bias, const B *norm,

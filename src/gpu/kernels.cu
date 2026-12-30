@@ -19,6 +19,11 @@ __device__ __forceinline__ float warp_sum(float x) {
         x += __shfl_xor_sync(0xffffffff, x, k);
     return x;
 }
+// The SiLU output is rounded to BF16 before the gating product.
+__device__ __forceinline__ B2 swiglu(B2 gate, B2 value, const B *__restrict__ table) {
+    auto bits = *reinterpret_cast<const uint32_t *>(&gate);
+    return __hmul2(__halves2bfloat162(table[bits & 65535], table[bits >> 16]), value);
+}
 #include "attention.cuh"
 #include "projection.cuh"
 
@@ -98,6 +103,8 @@ __device__ __forceinline__ float2 layer_stats(const float *v, int n, int d) {
 union Quad {
     uint2 v;
     B b[4];
+
+    __device__ B2 &pair(int i) { return reinterpret_cast<B2 *>(b)[i]; }
 };
 __device__ __forceinline__ Quad get4(const B *src) {
     Quad q;
@@ -123,8 +130,8 @@ __device__ __forceinline__ Quad rms(Quad x, Quad w, int d, float eps, bool activ
 
 __device__ __forceinline__ Quad add4(Quad a, Quad b) {
 #pragma unroll
-    for (int j = 0; j < 4; j++)
-        a.b[j] = __hadd(a.b[j], b.b[j]);
+    for (int j = 0; j < 2; j++)
+        a.pair(j) = __hadd2(a.pair(j), b.pair(j));
     return a;
 }
 
@@ -216,49 +223,7 @@ KERNEL start_axis(const B *input, const B *cache, B *save, B *x, B *out, const B
     put4(out + i, rms(y, get4(next + c), d, 1e-24f, false));
 }
 
-// A warp keeps the whole residual in registers across both norms.
-// Load the conditioning vector and next scale before the first reduction.
-template <int D>
-__device__ __forceinline__ void finish(B *x, B *delta, const B *weight, const B *condition, const B *next,
-                                      int prepare, int valid, int start) {
-    constexpr int groups = D / 128, bands = D == 384 ? 128 : 256;
-    int row = blockIdx.x * 4 + threadIdx.x / 32, t = (row + start) / bands;
-    Quad v[groups], w[groups], cond[groups], scale[groups];
-#pragma unroll
-    for (int j = 0; j < groups; j++) {
-        int c = j * 128 + threadIdx.x % 32 * 4, i = row * D + c;
-        v[j] = add4(get4(x + i), get4(delta + i));
-        w[j] = get4(weight + c);
-        if (t < valid)
-            cond[j] = get4(condition + t * D + c);
-        if (prepare)
-            scale[j] = get4(next + c);
-    }
-#pragma unroll
-    for (int phase = 0; phase < 2; phase++) {
-        float inv = warp_rms<D>(v, 1e-24f);
-#pragma unroll
-        for (int j = 0; j < groups; j++) {
-            Quad s = phase ? scale[j] : w[j];
-#pragma unroll
-            for (int l = 0; l < 4; l++)
-                v[j].b[l] = f(v[j].b[l]) * inv * f(s.b[l]);
-            if (!phase && t < valid)
-                v[j] = add4(v[j], cond[j]);
-            put4((phase ? delta : x) + row * D + j * 128 + threadIdx.x % 32 * 4, v[j]);
-        }
-        if (!prepare)
-            break;
-    }
-}
-
-KERNEL finish_axis(B *x, B *delta, const B *weight, const B *condition, const B *next, int d, int prepare,
-                   int valid, int start) {
-    if (d == 384)
-        finish<384>(x, delta, weight, condition, next, prepare, valid, start);
-    else
-        finish<512>(x, delta, weight, condition, next, prepare, valid, start);
-}
+#include "feed_forward.cuh"
 
 __device__ __forceinline__ float linspace(float lo, float hi, int i, int n) {
     if (n == 1)
@@ -307,19 +272,18 @@ KERNEL rotate(const uint4 *src, uint4 *dst, const float2 *table, int n, int d) {
     dst[((head * 3 + kind) * n + token) * (d / 8) + pair] = data.v;
 }
 
-KERNEL gated(const B2 *x, B2 *out, int d, int count) {
+KERNEL gated(const B2 *x, B2 *out, int d, int count, const B *table) {
     INDEX;
     if (i >= count)
         return;
     int off = (i / d) * 2 * d + i % d;
-    float2 a = __bfloat1622float2(x[off]), b = __bfloat1622float2(x[off + d]);
-    out[i] = __floats2bfloat162_rn(f(B(silu(a.x))) * b.x, f(B(silu(a.y))) * b.y);
+    out[i] = swiglu(x[off], x[off + d], table);
 }
 
-// The GELU domain is exactly 65536 BF16 bit patterns. Build the function
-// once on device, keeping the table in L2. The CUDA 13.2 libdevice erf
-// changed the rounded BF16 result for seven finite inputs vs CUDA 13.0.
-KERNEL make_gelu(B *table) {
+// Evaluate both activations once for all 65536 BF16 bit patterns.
+// The CUDA 13.2 libdevice erf changed the rounded BF16 result for
+// seven finite inputs vs CUDA 13.0.
+KERNEL make_activations(B *table, B *gate) {
     INDEX;
     float x = f(__ushort_as_bfloat16(i));
     B y = x * .5f * (1.f + erff(x * .7071067811865475f));
@@ -347,6 +311,7 @@ KERNEL make_gelu(B *table) {
         break;
     }
     table[i] = y;
+    gate[i] = silu(x);
 }
 KERNEL gelu(uint4 *x, const B *__restrict__ table, int n) {
     INDEX;
@@ -663,7 +628,7 @@ KERNEL log_mel(const float *energy, B *out, int n) {
 }
 
 constexpr int N = 352800, F = 801 * 1025;
-KERNEL analysis(const float2 *sources, float *frames, int count) {
+KERNEL analysis(const float2 *sources, float *frames, int count, int initial) {
     INDEX;
     if (i >= count)
         return;
@@ -672,7 +637,15 @@ KERNEL analysis(const float2 *sources, float *frames, int count) {
     if (p >= N)
         p = 2 * N - 2 - p;
     float2 v = sources[(ch / 2) * N + p];
-    frames[i] = (ch % 2 ? v.y : v.x) * hann_window(j, 2048);
+    float x = ch % 2 ? v.y : v.x;
+    // Both initial estimates in Large start from the same half of the
+    // mixture. Round before applying the Hann window, including at zero.
+    if (initial)
+        x = __fmul_rn(x, .5f);
+    float sample = x * hann_window(j, 2048);
+    frames[i] = sample;
+    if (initial)
+        frames[i + count] = sample;
 }
 KERNEL pack_spectrum(const float2 *spec, B *out, int channels) {
     INDEX;
@@ -912,34 +885,51 @@ KERNEL mask_large(const B *x, const B *w, const B *b, const float2 *spec, float2
 KERNEL mask_dereverb(const B *x, const B *w, const B *b, const float2 *spec, float2 *y) {
     apply_mask<192, 1, 1>(x, w, b, spec, y);
 }
-KERNEL synthesis(const float *frames, float2 *out, int count) {
-    INDEX;
-    if (i >= count)
-        return;
-    int t = i % N + 1024;
-    float2 s = make_float2(0, 0);
+// Accumulate both estimates of a refinement together. They have the same
+// overlap weights, but each inverse transform rounds independently.
+template <int Outputs>
+__device__ __forceinline__ void synthesize(const float *frames, int sample, float2 (&s)[Outputs]) {
+    constexpr int pitch = 801 * 2048;
+    int t = sample + 1024;
     float weight = 0;
     for (int k = max(0, (t - 2048 + 441) / 441); k <= min(t / 441, 800); k++) {
         int p = t - k * 441;
         float w = hann_window(p, 2048);
-        int idx = ((i / N) * 2 * 801 + k) * 2048 + p;
-        // irfft normalizes before windowing. Moving the power of two
-        // into the final division changes subnormal samples.
-        s.x += __fmul_rn(w, __fmul_rn(frames[idx], 1.f / 2048.f));
-        s.y += __fmul_rn(w, __fmul_rn(frames[idx + 801 * 2048], 1.f / 2048.f));
+#pragma unroll
+        for (int j = 0; j < Outputs; j++) {
+            int idx = 2 * j * pitch + k * 2048 + p;
+            // Moving the inverse FFT normalization changes subnormal samples.
+            s[j].x += __fmul_rn(w, __fmul_rn(frames[idx], 1.f / 2048.f));
+            s[j].y += __fmul_rn(w, __fmul_rn(frames[idx + pitch], 1.f / 2048.f));
+        }
         weight += __fmul_rn(w, w);
     }
-    out[i] = make_float2(s.x / weight, s.y / weight);
+#pragma unroll
+    for (int j = 0; j < Outputs; j++)
+        s[j] = make_float2(s[j].x / weight, s[j].y / weight);
 }
-KERNEL refine(const float2 *mix, float2 *src, int first) {
+KERNEL synthesis(const float *frames, float2 *out, int count) {
+    INDEX;
+    if (i >= count)
+        return;
+    float2 s[1] = {};
+    synthesize(frames + (i / N) * (2 * 801 * 2048), i % N, s);
+    out[i] = s[0];
+}
+KERNEL refine(const float *frames, const float2 *mix, float2 *out, int last) {
     INDEX;
     if (i >= N)
         return;
+    float2 s[2] = {};
+    synthesize(frames, i, s);
     float2 m = mix[i];
-    float2 a = first ? make_float2(0, 0) : src[i], b = first ? make_float2(0, 0) : src[N + i];
-    float x = (m.x - (a.x + b.x)) * .5f, y = (m.y - (a.y + b.y)) * .5f;
-    src[i] = make_float2(a.x + x, a.y + y);
-    src[N + i] = make_float2(b.x + x, b.y + y);
+    // PyTorch rounds the correction before adding it to either estimate.
+    // A fused multiply-add can change subnormal values and later passes.
+    float x = __fmul_rn(m.x - (s[0].x + s[1].x), .5f);
+    float y = __fmul_rn(m.y - (s[0].y + s[1].y), .5f);
+    out[i] = make_float2(s[0].x + x, s[0].y + y);
+    if (!last)
+        out[N + i] = make_float2(s[1].x + x, s[1].y + y);
 }
 
 // The next window can still change all samples beyond emit. Keep those

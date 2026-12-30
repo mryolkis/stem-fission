@@ -9,8 +9,7 @@ use cudarc::{
         sys::{cufftType::*, float2},
     },
     driver::{
-        CudaContext, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut, LaunchConfig,
-        PushKernelArg,
+        CudaContext, CudaModule, CudaSlice, CudaStream, CudaView, LaunchConfig, PushKernelArg,
     },
     nvrtc::Ptx,
 };
@@ -22,6 +21,7 @@ type Pcm = CudaSlice<f32>;
 type Weights = HashMap<String, Tensor>;
 const FRAMES: usize = 801;
 const FREQ: usize = 1025;
+const FF_SMEM: u32 = 96 * 1024;
 
 fn output_smem(d: usize) -> u32 {
     // Stage a complete row tile for both the matrix product and RMSNorm.
@@ -62,6 +62,7 @@ pub(crate) struct Gpu {
     blas: Blas,
     dnn: Dnn,
     gelu: Tensor,
+    silu: Tensor,
     axis_rotary: Pcm,
     mel: CudaFft,
     analysis: CudaFft,
@@ -188,10 +189,21 @@ impl Gpu {
             include_bytes!(concat!(env!("OUT_DIR"), "/fission.fatbin")).to_vec(),
         ))?;
         use cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES;
+        let ff = if opt.model == Model::Small {
+            "ff384"
+        } else {
+            "ff512"
+        };
+        module.load_function(ff)?.set_attribute(
+            CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            FF_SMEM as i32,
+        )?;
+        // The spectral kernel keeps the projection and two hidden
+        // channels per input channel in shared memory (48 or 72 KiB).
         if opt.model != Model::Small {
-            module.load_function("att_out512")?.set_attribute(
+            module.load_function("spectral_ff192")?.set_attribute(
                 CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                output_smem(512) as i32,
+                3 * output_smem(192) as i32,
             )?;
         }
         let blas = Blas::new(&stream)?;
@@ -223,6 +235,7 @@ impl Gpu {
             filters: unsafe { stream.alloc(128 * 513)? },
             hann: unsafe { stream.alloc(80 * 171)? },
             gelu: unsafe { stream.alloc(65536)? },
+            silu: unsafe { stream.alloc(65536)? },
             axis_rotary: unsafe { stream.alloc(FRAMES * 64)? },
             stream,
             module,
@@ -235,7 +248,7 @@ impl Gpu {
             separators: Vec::new(),
             model: opt.model,
         };
-        launch!(gpu, "make_gelu", 256, 256; &mut gpu.gelu);
+        launch!(gpu, "make_activations", 256, 256; &mut gpu.gelu, &mut gpu.silu);
         // Unlike the audio encoder, both separator axes use absolute
         // positions. Every shorter axis reads a prefix of this table.
         launch!(gpu, "rotary_table", (FRAMES * 32).div_ceil(256), 256;
@@ -249,11 +262,31 @@ impl Gpu {
     fn load(&self, archive: &Archive, report: &mut Report<'_>) -> Result<Weights> {
         let mut weights = Weights::new();
         let mut staging = HashMap::new();
+        let mut upload = |data: &[B]| -> Result<Tensor> {
+            // Use the same pinned staging for both prepacked and plain
+            // matrices. Reusing the buffer waits for its last PCIe copy.
+            if data.len() >= 1 << 20 {
+                let slot = staging.entry(data.len()).or_insert_with(|| unsafe {
+                    self.stream.context().alloc_pinned::<B>(data.len()).ok()
+                });
+                if let Some(buf) = slot {
+                    buf.as_mut_slice()?.copy_from_slice(data);
+                    return Ok(self.stream.clone_htod(&*buf)?);
+                }
+            }
+            Ok(self.stream.clone_htod(data)?)
+        };
         archive.read(report, |name, data| {
             let spec = if self.model == Model::Small { 128 } else { 192 };
             let d = if self.model == Model::Small { 384 } else { 512 };
             let output = match name {
+                "encoder.attention.feed_forward_in.weight"
+                | "decoder.attention.feed_forward_in.weight" => Some((4 * spec, spec)),
+                "encoder.attention.feed_forward_out.weight"
+                | "decoder.attention.feed_forward_out.weight" => Some((spec, 2 * spec)),
                 "decoder.conv_in.weight" => Some((spec, 9 * d)),
+                _ if name.ends_with(".feed_forward.1.weight") => Some((4 * d, d)),
+                _ if name.ends_with(".feed_forward.3.weight") => Some((d, 4 * d)),
                 "encoder.attention.out.weight" | "decoder.attention.out.weight" => {
                     Some((spec, spec))
                 }
@@ -268,7 +301,7 @@ impl Gpu {
             };
             let tensor = if let Some((cols, inner)) = output {
                 ensure!(data.len() == cols * inner, "Invalid projection {name}");
-                let src = self.stream.clone_htod(data)?;
+                let src = upload(data)?;
                 let mut packed = self.tensor(data.len())?;
                 launch!(self, "pack_output", data.len().div_ceil(8 * 256), 256;
                     &src, &mut packed, &(cols as i32), &(inner as i32));
@@ -282,7 +315,7 @@ impl Gpu {
                     256usize
                 };
                 ensure!(data.len().is_multiple_of(keys));
-                let src = self.stream.clone_htod(data)?;
+                let src = upload(data)?;
                 let n = data.len() / keys * keys.next_multiple_of(64) / 2;
                 let mut packed = self.tensor(n * 2)?;
                 launch!(self, "pack_attention_bias", n.div_ceil(256), 256;
@@ -331,21 +364,8 @@ impl Gpu {
                     }
                 }
                 self.stream.clone_htod(&packed)?
-            } else if data.len() >= 1 << 20 {
-                // Repeated layer shapes share a pinned buffer. The CPU
-                // fills the next one while PCIe transfers the previous
-                // matrix. Reusing the same buffer waits on its copy event.
-                let slot = staging.entry(data.len()).or_insert_with(|| unsafe {
-                    self.stream.context().alloc_pinned::<B>(data.len()).ok()
-                });
-                if let Some(buf) = slot {
-                    buf.as_mut_slice()?.copy_from_slice(data);
-                    self.stream.clone_htod(&*buf)?
-                } else {
-                    self.stream.clone_htod(data)?
-                }
             } else {
-                self.stream.clone_htod(data)?
+                upload(data)?
             };
             weights.insert(name.to_owned(), tensor);
             Ok(())
@@ -388,8 +408,6 @@ impl Gpu {
         let bias = &w[&format!("{p}.bias")];
         let weights = &w[&format!("{p}.weight")];
         let (kernel, output) = match (d, bias.len()) {
-            (128, 512) => ("spectral128", 2 * d),
-            (192, 768) => ("spectral192", 2 * d),
             (384, 768) => ("conv384", d),
             (1024, 8192) => ("encoder_ff1024", 4 * d),
             (1280, 10240) => ("encoder_ff1280", 4 * d),
@@ -401,7 +419,7 @@ impl Gpu {
             rows.div_ceil(128) * (bias.len() / 64)
         };
         let mut y = self.tensor(rows * output)?;
-        launch!(self, kernel, grid, 128; &x, weights, bias, &mut y, &(rows as i32), &self.gelu);
+        launch!(self, kernel, grid, 128; &x, weights, bias, &mut y, &(rows as i32), &self.silu);
         Ok(y)
     }
 

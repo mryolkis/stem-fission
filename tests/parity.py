@@ -130,11 +130,17 @@ def fixtures(root, sweep):
         isolated = torch.zeros(2, 352800)
         isolated[0, 256 * 441 - 1024] = -0.25
         save_wav(root / "isolated.wav", isolated, 44100)
-        yield "v1-Large", "high", ["vocals"], ["isolated"]
+        # A fused multiply-add skips the rounding of the half-error.
+        # At subnormal amplitudes that also changes the next pass's input.
+        tiny = torch.randn(9000, 2, generator=torch.Generator().manual_seed(1678))
+        save_wav(root / "subnormal.wav", tiny.T * 2.0**-130, 44100)
+        yield "v1-Large", "high", ["vocals"], ["isolated", "subnormal"]
         # Explicit pass count and overlap divisor in the reference pipeline.
         yield "v1-Large", "medium", ["vocals"], ["x176401"], 5, 2
         yield "v1-Small", "highest", [], ["x352801"], 1, 1
         yield "v1-Small", "medium", ["vocals"], ["x31000"], 1, 100
+        # A 50,400-sample hop ends inside a 147-phase input FIR period.
+        yield "v1-Small", "medium", ["vocals"], [streamed], 1, 7
 
 
 def check_wav(expected, actual):

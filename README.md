@@ -4,7 +4,7 @@
 
 Stem Fission splits a recording into vocals, drums, bass and other instruments. A separate model removes reverb from isolated vocals. The desktop app, command line and library share one Rust and CUDA implementation of [Meta Stem Fission](https://github.com/facebookresearch/stem-fission/tree/68b464ecb92f6d6b60747e52a46279b77e401db5). Audio stays on your computer.
 
-On an RTX 4070 the build with optimized kernels matched PyTorch byte for byte on [all 419 tested WAV files](BENCHMARK.md#matching-pytorch) with TTA off. This build ran [1.81–2.25× faster than PyTorch](BENCHMARK.md#inference-speed) on an eight-second input at `medium`.
+On an RTX 4070 the new CUDA kernels matched PyTorch byte for byte on [all 421 tested WAV files](BENCHMARK.md#matching-pytorch) with TTA off. On an eight-second stereo input at `medium`, inference ran [1.96–2.42× faster than PyTorch](BENCHMARK.md#inference-speed) and took 5.43–6.18% less time than the previous native build.
 
 ## Quick start on Windows
 
@@ -49,6 +49,8 @@ In the GUI, edit **Passes** and **Overlap** under **Separation**. Switching mode
 
 For Large, `--passes N` accepts a positive integer. Each pass refines the previous estimate within the same window. The model has three learned pass embeddings. Passes four and up reuse the third embedding while continuing to refine the signal. Only the last estimate is returned. Small and Dereverb always use one pass.
 
+On the [eight-second RTX 4070 benchmark](BENCHMARK.md#inference-speed), Large took **0.97 s for one pass, 2.74 s for three and 4.66 s for five** with vocals only, 0.5 overlap and TTA off. These times exclude model loading. The encoder runs once per window for all passes.
+
 ### How often to start a new window
 
 The model processes eight-second windows at 44.1 kHz. `--overlap` is the fraction shared with the next window, from `0` to `0.99` inclusive. Both decimal points and commas work. The GUI displays the window hop as you type, approximately `8 × (1 − overlap)` seconds.
@@ -76,7 +78,7 @@ Test-time augmentation (TTA) adds runs on modified copies of the input. The prog
 
 The **TTA** switch controls both switches below it. To use one transform, turn on just that individual switch. **Input variants** counts the original too. Each variant uses the same pass count and overlap.
 
-With **5 passes and full TTA**, each active Large network runs 5 × 3 = 15 refinements per window. At the same overlap, that is five times the refinement work of 3 passes without TTA. Wall time need not scale by the same factor. A full-song quality advantage for five passes with TTA has yet to be established.
+With **5 passes and full TTA**, each active Large network can run 5 × 3 = 15 refinements per window. If the channels match bit for bit or one is the exact negative of the other, two variants have identical inputs. The network then needs only 10 refinements. Each variant keeps its own inverse transform, weight in the average and progress count. A full-song quality advantage for five passes with TTA has yet to be established.
 
 ## Command line
 
@@ -175,7 +177,7 @@ For offline use, copy the verified DLLs and `.pt` files to the corresponding fol
 | `Output already exists` or `Duplicate output folder` | Choose a new output directory or process inputs with the same base name in separate runs. |
 | SHA-256 error | Check the path in the error. Move the damaged file out of the cache and retry the download. |
 | `Unexpected CUDA library` | Check the DLL path and version. If a C API host has loaded a different version, run separation in a separate process. |
-| Out of memory | Try Small or request only the Large stems you need. Disable TTA to save system RAM. Inputs at 44.1 kHz need no resampling. |
+| Out of memory | Try Small or request only the Large stems you need. Disable TTA to save system RAM and VRAM. Inputs at 44.1 kHz need no resampling. |
 
 ## Build from source
 

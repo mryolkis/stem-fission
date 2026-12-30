@@ -3,7 +3,6 @@
 import argparse
 from contextlib import contextmanager, nullcontext
 import csv
-import ctypes as c
 from importlib.util import module_from_spec, spec_from_file_location
 import io
 import json
@@ -158,8 +157,6 @@ def measure(get_metrics, ref, estimate, mix, device):
 @contextmanager
 def separator(path, model):
     dll = bindings(path)
-    dll.sf_set_inference.argtypes = [c.c_void_p, c.c_uint32, c.c_double, c.c_uint32]
-    dll.sf_set_inference.restype = c.c_int
     handle = dll.sf_create(model.encode(), b"medium", None, None, 0)
     if not handle:
         raise RuntimeError(dll.sf_last_error().decode())

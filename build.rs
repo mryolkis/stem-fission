@@ -4,6 +4,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/gpu/kernels.cu");
     println!("cargo:rerun-if-changed=src/gpu/attention.cuh");
     println!("cargo:rerun-if-changed=src/gpu/projection.cuh");
+    println!("cargo:rerun-if-changed=src/gpu/feed_forward.cuh");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("fission.fatbin");
     // Native Ada machine code, plus PTX for other BF16 Tensor Core GPUs.
     let status = Command::new("nvcc")

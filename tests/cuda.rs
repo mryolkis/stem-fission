@@ -240,3 +240,79 @@ fn tta_matches_independent_runs() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "golden PCM for RTX 4070, Windows and official checkpoints"]
+fn tta_encoder_reuse() -> Result<()> {
+    // Three independent runs of unmodified Meta 68b464e with PyTorch
+    // 2.11.0+cu130. Undo each transform, add in order in float32, divide
+    // by three and hash the interleaved little-endian samples.
+    for (model, opposite) in [
+        (Model::Large, false),
+        (Model::Large, true),
+        (Model::Dereverb, false),
+    ] {
+        let large = model == Model::Large;
+        let options = Options {
+            model,
+            quality: Some(Quality::Medium),
+            passes: Some(if large { 5 } else { 1 }),
+            stems: if large { vec![Stem::Vocals] } else { vec![] },
+            tta: Tta {
+                swap: true,
+                polarity: true,
+            },
+            ..Default::default()
+        };
+        let mut x = vec![[0.; 2]; if large { 6247 } else { 74251 }];
+        let expected: &[&str] = if large {
+            // Swapping matches the original or the inverted input.
+            // The predicted channels still need distinct inverses.
+            for frame in x.iter_mut().step_by(127) {
+                *frame = [0.5; 2];
+            }
+            if opposite {
+                for [l, r] in &mut x {
+                    *r = -*l;
+                }
+                &["d1e19377ddf5b95e0a6fd0aa640247af903ad9c1d8a2492a84762c70cd9b8f14"]
+            } else {
+                &["c29e669a4c0fdca1a797feff30eb3df7817eebfc82e05577068c4a8b0853b609"]
+            }
+        } else {
+            // Equal channel power, different signals. The tie selects
+            // channel zero, so swapping changes the encoder input.
+            x[1097][0] = 0.5;
+            x[11047][1] = 0.5;
+            &[
+                "eaa30e3b4a008e65c4d62a44f79ccc1fe3dcc8ef7c6b6d86ea9e2c05bb861af0",
+                "f796e2e6c3d6a1693b5f33323f6bdc599088c10a69cd0422492014e223d1d2a4",
+            ]
+        };
+        let mut separator = Separator::new(&options, &mut |_| Ok(()))?;
+        let mut steps = Vec::new();
+        let mut chunks = Vec::new();
+        let out = separator.separate(&x, 44100, &mut |event| {
+            match event {
+                Progress::Pass { step, passes, .. } => {
+                    assert_eq!(passes, 5);
+                    steps.push(step);
+                }
+                Progress::Chunk { done, total } => {
+                    assert_eq!(total, 3);
+                    chunks.push(done);
+                }
+                _ => {}
+            }
+            Ok(())
+        })?;
+        assert_eq!(chunks, [0, 1, 2, 3]);
+        assert_eq!(steps, [1, 2, 3, 4, 5].repeat(if large { 3 } else { 0 }));
+        assert_eq!(out.len(), expected.len());
+        for ((stem, pcm), digest) in out.iter().zip(expected) {
+            let actual = Sha256::digest(bytemuck::cast_slice(pcm));
+            assert_eq!(format!("{actual:x}"), *digest, "{model:?} {stem:?}");
+        }
+    }
+    Ok(())
+}

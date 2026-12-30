@@ -1,5 +1,6 @@
 use super::audio::DeviceFir;
 use super::*;
+use half::slice::HalfFloatSliceExt;
 use std::ops::Range;
 
 // The inverse FFT at t covers [441*t - 1024, 441*t + 1023].
@@ -80,15 +81,17 @@ fn signal_extent_includes_fft_reflections_and_refinement() {
 
 pub(crate) struct Encoded {
     mix: Pcm,
-    features: Tensor,
+    initial: (CudaSlice<float2>, Tensor),
+    mel: Vec<B>,
+    residuals: Vec<Vec<Tensor>>,
     signal: Range<usize>,
 }
 
 // State belongs to one recording, including when a job is cancelled.
-pub(crate) struct Estimates {
+pub(crate) struct Estimates<'a> {
     pub tracks: crate::Output,
     channels: Vec<Channel>,
-    filter: Option<DeviceFir>,
+    filter: Option<&'a DeviceFir>,
     spectra: Vec<Option<Tensor>>,
 }
 
@@ -99,12 +102,12 @@ struct Channel {
 }
 
 impl Gpu {
-    pub fn estimates(
+    pub fn estimates<'a>(
         &self,
         frames: usize,
         stems: &[Stem],
-        filter: Option<DeviceFir>,
-    ) -> Result<Estimates> {
+        filter: Option<&'a DeviceFir>,
+    ) -> Result<Estimates<'a>> {
         // Small produces all stems in one network. The other models may
         // need unselected stems to compute the residual after resampling.
         let mut tracks = Vec::new();
@@ -157,7 +160,13 @@ impl Gpu {
 
     // Queue the encoder first so the caller can do useful host work
     // before submitting the separator on this same private stream.
-    pub fn begin(&self, chunk: &[Frame], valid: usize) -> Result<Option<Encoded>> {
+    pub fn begin(
+        &self,
+        chunk: &[Frame],
+        valid: usize,
+        tta: bool,
+        previous: Option<Encoded>,
+    ) -> Result<Option<Encoded>> {
         // Include reflected padding, but avoid scanning a known zero tail.
         let n = if self.model != Model::Dereverb && valid > WINDOW / 2 {
             WINDOW
@@ -173,98 +182,130 @@ impl Gpu {
         } else {
             -1
         };
-        let features = self.encode(&mix, valid, channel)?;
+        let patches = self.patches(&mix, valid, channel)?;
+        // Compare the actual BF16 encoder input, including signed zeros.
+        // TTA can change the louder channel or resampling results. Never
+        // assume that a sign change or a channel swap preserves the input.
+        let mel = if tta {
+            self.stream.clone_dtoh(&patches)?
+        } else {
+            Vec::new()
+        };
+        let residuals =
+            match previous.filter(|p| tta && p.mel.reinterpret_cast() == mel.reinterpret_cast()) {
+                Some(p) => p.residuals,
+                None => {
+                    let features = self.encode(&patches, valid)?;
+                    self.separators
+                        .iter()
+                        .map(|(w, _)| self.adapters(w, &features))
+                        .collect::<Result<_>>()?
+                }
+            };
+        // Every separator sees the same first spectrum. Only refinements
+        // need another analysis of their own estimates.
+        let initial = self.stft(&mix)?;
         Ok(Some(Encoded {
             mix,
-            features,
+            initial,
+            mel,
+            residuals,
             signal,
         }))
     }
 
+    // A silent window or a repeated TTA input still completes each
+    // requested pass and gives the caller the same cancellation points.
+    pub fn report_reused_passes(&self, passes: usize, report: &mut Report<'_>) -> Result<()> {
+        if self.model == Model::Large {
+            for (_, names) in &self.separators {
+                for step in 1..=passes {
+                    report(Progress::Pass {
+                        stem: names[0],
+                        step,
+                        passes,
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn run(
         &self,
-        encoded: Option<Encoded>,
-        window: Window,
+        encoded: Option<&Encoded>,
+        window: &Window,
         inference: crate::Inference,
-        result: &mut Estimates,
+        result: &mut Estimates<'_>,
         dest: usize,
         report: &mut Report<'_>,
     ) -> Result<usize> {
         let passes = inference.passes;
+        if encoded.is_none() {
+            self.report_reused_passes(passes, report)?;
+        }
         let crop = decoder_frames(&window.src);
         let mut ready = window.dst.clone();
         let mut offset = 0;
-        for ((w, names), cache) in self.separators.iter().zip(&mut result.spectra) {
-            let mut pass = |step: usize| {
-                report(Progress::Pass {
-                    stem: names[0],
-                    step: step + 1,
-                    passes,
-                })
-            };
+        for (index, ((w, names), cache)) in
+            self.separators.iter().zip(&mut result.spectra).enumerate()
+        {
             let mut out = if let Some(Encoded {
                 mix,
-                features,
+                initial,
+                residuals,
                 signal,
-            }) = &encoded
+                ..
+            }) = encoded
             {
                 let last = refined_frames(signal, passes - 1);
                 let mut output_frames = last.start.max(crop.start)..last.end.min(crop.end);
                 if output_frames.is_empty() {
                     output_frames = crop.clone();
                 }
-                let residuals = self.adapters(w, features)?;
-                if self.model == Model::Large {
-                    let mut src = unsafe { self.stream.alloc::<f32>(4 * WINDOW)? };
-                    launch!(self, "refine", WINDOW.div_ceil(256), 256; mix, &mut src, &1i32);
-                    // PyTorch reuses the last learned pass embedding for
-                    // every subsequent refinement of the same estimate.
-                    let embeddings = w["pass_embedding"].len() / self.dimensions().1;
-                    ensure!(embeddings > 0, "Missing pass embedding");
-                    for step in 0..passes {
-                        pass(step)?;
-                        let (spec, input) = self.stft(&src)?;
-                        drop(src);
-                        // Retain every potentially nonzero mask plus both
-                        // convolution neighbours for intermediate estimates.
-                        let active = refined_frames(signal, step);
-                        let count = active.end;
-                        let frames = if step + 1 == passes {
-                            output_frames.clone()
-                        } else {
-                            active
-                        };
-                        let reuse = (step == 0).then_some((&window, &mut *cache));
-                        let embedding = step.min(embeddings - 1) as i32;
-                        let bands =
-                            self.band_tokens(w, input, count, reuse, &residuals[0], embedding)?;
-                        let decoded = self.transform(w, bands, &residuals, &frames)?;
-                        src = self.istft(w, &spec, decoded, frames.start)?;
-                        launch!(self, "refine", WINDOW.div_ceil(256), 256; mix, &mut src, &0i32);
-                    }
-                    src
+                let residuals = &residuals[index];
+                let embeddings = if self.model == Model::Large {
+                    let count = w["pass_embedding"].len() / self.dimensions().1;
+                    ensure!(count > 0, "Missing pass embedding");
+                    count
                 } else {
-                    let (spec, input) = self.stft(mix)?;
-                    let bands = self.band_tokens(
-                        w,
-                        input,
-                        signal.end,
-                        Some((&window, cache)),
-                        &residuals[0],
-                        -1,
-                    )?;
-                    let decoded = self.transform(w, bands, &residuals, &output_frames)?;
-                    self.istft(w, &spec, decoded, output_frames.start)?
+                    0
+                };
+                let mut estimate = None;
+                for step in 0..passes {
+                    let embedding = if embeddings > 0 {
+                        report(Progress::Pass {
+                            stem: names[0],
+                            step: step + 1,
+                            passes,
+                        })?;
+                        // Later passes repeat the last learned embedding.
+                        step.min(embeddings - 1) as i32
+                    } else {
+                        -1
+                    };
+                    let refined;
+                    let (spec, input) = if let Some(src) = estimate.take() {
+                        refined = self.stft(&src)?;
+                        &refined
+                    } else {
+                        initial
+                    };
+                    let final_pass = step + 1 == passes;
+                    let active = refined_frames(signal, step);
+                    let reuse = (step == 0).then_some((window, &mut *cache));
+                    let bands =
+                        self.band_tokens(w, input, active.end, reuse, &residuals[0], embedding)?;
+                    // Intermediate passes need the entire nonzero estimate.
+                    let frames = if final_pass { &output_frames } else { &active };
+                    let decoded = self.transform(w, bands, residuals, frames)?;
+                    estimate = Some(self.istft(w, spec, decoded, frames.start, mix, final_pass)?);
                 }
+                estimate.context("Missing separation pass")?
             } else {
                 // Earlier windows can still contribute to these samples.
                 // Keep the overlap weights and callback sequence intact.
                 *cache = None;
-                if self.model == Model::Large {
-                    for step in 0..passes {
-                        pass(step)?;
-                    }
-                }
                 self.stream.alloc_zeros(2 * WINDOW * names.len())?
             };
             let count = if self.model == Model::Small {
@@ -289,8 +330,8 @@ impl Gpu {
                 for (channel, (_, pcm)) in tracks.iter_mut().zip(&mut result.tracks[offset..]) {
                     let base = 2 * (channel.index * WINDOW + window.src.start);
                     let samples = out.slice(base..base + 2 * emitted);
-                    if let Some(fir) = &result.filter {
-                        ready = fir.download(self, &mut channel.history, &samples, &window, pcm)?;
+                    if let Some(fir) = result.filter {
+                        ready = fir.download(self, &mut channel.history, &samples, window, pcm)?;
                     } else {
                         self.stream
                             .memcpy_dtoh(&samples, pcm[dest..dest + emitted].as_flattened_mut())?;
@@ -345,36 +386,6 @@ impl Gpu {
         Ok(residuals)
     }
 
-    // One block completes all channels of each token, rounds the projection
-    // and residual separately, then computes RMSNorm without a temporary.
-    fn project_norm(
-        &self,
-        w: &Weights,
-        p: &str,
-        scale: &Tensor,
-        input: &mut CudaViewMut<'_, B>,
-        x: &mut CudaViewMut<'_, B>,
-    ) -> Result<()> {
-        let d = scale.len();
-        let rows = x.len() / d;
-        let bias = w.get(&format!("{p}.bias"));
-        let name = match (d, bias.is_some()) {
-            (512, false) => "att_out512",
-            (384, false) => "att_out384",
-            (384, true) => "conv_out384",
-            _ => anyhow::bail!("Unexpected output projection {p}"),
-        };
-        ensure!(rows.is_multiple_of(64) && input.len() == rows * d && x.len() == input.len());
-        let (tile, threads) = if d == 384 { (32, 384) } else { (64, 1024) };
-        launch!(self, name, rows / tile, threads, output_smem(d);
-            input, &w[&format!("{p}.weight")], bias.unwrap_or(scale), x, scale);
-        Ok(())
-    }
-
-    // Tile the two feed-forward projections together. The GELU buffer
-    // stays near the 4070's L2 capacity and the second projection reuses
-    // the input allocation. On the two shortest Small axes this takes
-    // at most two tiles, keeping the original cuBLASLt reduction plan.
     fn finish_axis(
         &self,
         w: &Weights,
@@ -388,39 +399,29 @@ impl Gpu {
         let d = scale.len();
         ensure!(matches!(d, 384 | 512) && x.len() == norm.len());
         let valid = condition.map_or(0, |r| r.len() / d);
-        let rows = x.len() / d;
-        let tile = if d == 512 {
-            8832
-        } else if rows <= 25728 {
-            14720
-        } else {
-            11776
-        };
-        let mut hidden = self.tensor(tile.min(active.len()) * 4 * d)?;
         let ff = if d == 512 { "ff512" } else { "ff384" };
-        let a = &w[&format!("{p}.feed_forward.1.weight")];
-        let ab = &w[&format!("{p}.feed_forward.1.bias")];
-        let b = &w[&format!("{p}.feed_forward.3.weight")];
-        let bb = &w[&format!("{p}.feed_forward.3.bias")];
-        for start in active.clone().step_by(tile) {
-            let count = tile.min(active.end - start);
-            let range = start * d..(start + count) * d;
-            let source = norm.slice(range.clone());
-            launch!(self, ff, count.div_ceil(128) * (d / 16), 128;
-                &source, a, ab, &mut hidden, &(count as i32), &self.gelu);
-            let mut delta = norm.slice_mut(range.clone());
-            self.blas.project(
-                &hidden.slice(..count * 4 * d),
-                b,
-                Some(bb),
-                [rows, 4 * d],
-                &mut delta,
-            )?;
-            let mut residual = x.slice_mut(range);
-            launch!(self, "finish_axis", count / 4, 128;
-                &mut residual, &mut delta, scale, condition.unwrap_or(scale), next.unwrap_or(scale),
-                &(d as i32), &i32::from(next.is_some()), &(valid as i32), &(start as i32));
-        }
+        let proj = if d == 384 && condition.is_none() {
+            format!("{p}.conv.proj_out")
+        } else {
+            format!("{p}.attention.out")
+        };
+        let bias = w.get(&format!("{proj}.bias"));
+        let range = active.start * d..active.end * d;
+        // Use the full axis length, even when the last layer is cropped.
+        let split = d == 384 && x.len() / d == 201 * 128;
+        ensure!(
+            active.start.is_multiple_of(64)
+                && active.end.is_multiple_of(64)
+                && range.end <= x.len()
+        );
+        launch!(self, ff, active.len() / 64, d, FF_SMEM;
+            &mut norm.slice_mut(range.clone()),
+            &w[&format!("{proj}.weight")], bias.unwrap_or(scale),
+            &w[&format!("{p}.feed_forward.0.weight")],
+            &w[&format!("{p}.feed_forward.1.weight")], &w[&format!("{p}.feed_forward.1.bias")],
+            &w[&format!("{p}.feed_forward.3.weight")], &w[&format!("{p}.feed_forward.3.bias")],
+            &self.gelu, &mut x.slice_mut(range), scale, condition.unwrap_or(scale), next.unwrap_or(scale),
+            &(valid as i32), &(active.start as i32), &i32::from(next.is_some()), &i32::from(split), &i32::from(bias.is_some()));
         Ok(())
     }
 
@@ -443,14 +444,21 @@ impl Gpu {
         let kvw = &w[&format!("{p}.key_value.weight")];
         let kvb = w.get(&format!("{p}.key_value.bias"));
         let bias = &w[&format!("{p}.bias")];
-        let ff_in = format!("{p}.feed_forward_in");
-        let (name, project, add) = if d == 128 {
-            ("spectral32", "spectral_norm128", "spectral_out128")
+        let proj = &w[&format!("{p}.out.weight")];
+        let scale = &w[&format!("{p}.feed_forward_norm.weight")];
+        let up = &w[&format!("{p}.feed_forward_in.weight")];
+        let up_bias = &w[&format!("{p}.feed_forward_in.bias")];
+        let down = &w[&format!("{p}.feed_forward_out.weight")];
+        let down_bias = &w[&format!("{p}.feed_forward_out.bias")];
+        let (name, finish) = if d == 128 {
+            ("spectral32", "spectral_ff128")
         } else {
-            ("spectral24", "spectral_norm192", "spectral_out192")
+            ("spectral24", "spectral_ff192")
         };
         let mut x = self.tensor(frames * queries * d)?;
-        let tile = 32;
+        // The wider encoder projects 1,025 keys per frame and needs
+        // a smaller group to keep the K/V tensor in cache.
+        let tile = if keys == FREQ && d == 192 { 34 } else { 41 };
         for start in (0..frames).step_by(tile) {
             let count = tile.min(frames - start);
             let input = norm.slice(start * keys * d..(start + count) * keys * d);
@@ -464,13 +472,9 @@ impl Gpu {
                 &0i32, &0i32);
             drop(kv);
             let mut out = x.slice_mut(start * queries * d..(start + count) * queries * d);
-            launch!(self, project, rows.div_ceil(64), 2 * d, output_smem(d);
-                &mut att, &w[&format!("{p}.out.weight")], &mut out,
-                &w[&format!("{p}.feed_forward_norm.weight")], &(rows as i32));
-            let ff = self.activated(w, &ff_in, att.as_view(), d)?;
-            launch!(self, add, rows.div_ceil(128) * (d / 64), 128;
-                &ff, &w[&format!("{p}.feed_forward_out.weight")],
-                &w[&format!("{p}.feed_forward_out.bias")], &mut out, &(rows as i32));
+            launch!(self, finish, rows.div_ceil(64), 2 * d, 3 * output_smem(d);
+                &att, proj, scale, up, up_bias, down, down_bias,
+                &self.silu, &mut out, &(rows as i32));
         }
         Ok(x)
     }
@@ -491,16 +495,18 @@ impl Gpu {
             .checked_div(stride)
             .unwrap_or_else(|| self.dimensions().0);
         let conv = stride != 0 && self.model == Model::Small;
-        let ff_scale = &w[&format!("{p}.feed_forward.0.weight")];
         {
             // QKV is local to a group of independent sequences. Reuse
             // the normalized input for the attention result once each
             // group has been projected on this stream.
+            // Time groups must match time_bands in projection.cuh. For
+            // Large, two groups per axis also bound the packed QKV buffer
+            // to half a window, including on every refinement pass.
             let (project, tile) = match (d, stride) {
-                (384, 128) => ("time_qkv384", 64),
-                (512, 256) => ("time_qkv512", 64),
+                (384, 128) => ("time_qkv384", stride / 2),
+                (512, 256) => ("time_qkv512", stride / 2),
                 (384, 0) => ("qkv384", 64),
-                (512, 0) => ("qkv512", 128),
+                (512, 0) => ("qkv512", FRAMES.div_ceil(2)),
                 _ => anyhow::bail!("Unexpected attention shape"),
             };
             // Time attention needs every key and value, even for a
@@ -530,7 +536,7 @@ impl Gpu {
                 launch!(self, project, len.div_ceil(128) * (heads * 3 + 1), 128;
                     &norm.slice(first * d..), qkv, &self.axis_rotary, &mut packed, &(n as i32), &(len as i32),
                     gw, gb, &mut gate.slice_mut(first * heads..),
-                    &((queries.start * 64) as i32), &((queries.end * 64) as i32));
+                    &((queries.start * tile) as i32), &((queries.end * tile) as i32));
                 let dest = first + queries.start * stride;
                 launch!(self, name, count * heads * queries.len().div_ceil(64), 128;
                     &packed.slice(queries.start * 64..), &packed, bias.unwrap_or(&gate),
@@ -539,15 +545,12 @@ impl Gpu {
                     &i32::from(gain.is_some()));
             }
         }
-        let scale = if conv {
-            &w[&format!("{p}.conv.norm_in.weight")]
-        } else {
-            ff_scale
-        };
-        let mut norm = norm.slice_mut(active.start * d..active.end * d);
-        let mut x = x.slice_mut(active.start * d..active.end * d);
-        self.project_norm(w, &format!("{a}.out"), scale, &mut norm, &mut x)?;
         if conv {
+            let range = active.start * d..active.end * d;
+            let mut norm = norm.slice_mut(range.clone());
+            let mut x = x.slice_mut(range);
+            launch!(self, "att_out384", active.len() / 32, 384, output_smem(d);
+                &mut norm, &w[&format!("{a}.out.weight")], &mut x, &w[&format!("{p}.conv.norm_in.weight")]);
             let c = format!("{p}.conv");
             let input = self.activated(w, &format!("{c}.proj_in"), norm.as_view(), d)?;
             let weight = &w[&format!("{c}.conv.weight")];
@@ -557,7 +560,6 @@ impl Gpu {
                 &input, weight, &w[&format!("{c}.conv.bias")], &w[&format!("{c}.norm_out.weight")],
                 &mut norm, &(frames as i32));
             drop(input);
-            self.project_norm(w, &format!("{c}.proj_out"), ff_scale, &mut norm, &mut x)?;
         }
         Ok(())
     }
@@ -573,7 +575,7 @@ impl Gpu {
     fn band_tokens(
         &self,
         w: &Weights,
-        input: Tensor,
+        input: &Tensor,
         count: usize,
         reuse: Option<(&Window, &mut Option<Tensor>)>,
         r: &Tensor,
@@ -596,9 +598,8 @@ impl Gpu {
         let input_frames = (count.max(shared + 5) + 2).min(FRAMES) - skip;
         let mut x = self.tensor(input_frames * FREQ * spec)?;
         launch!(self, kernel, input_frames * FREQ.div_ceil(80), 256;
-            &input, &w["encoder.conv_in.weight"], &w["encoder.conv_in.bias"],
+            input, &w["encoder.conv_in.weight"], &w["encoder.conv_in.bias"],
             &w["encoder.norm_in.weight"], &w["encoder.attention.norm.weight"], &mut x, &(skip as i32));
-        drop(input);
         let tokens = self.spectral(w, "encoder.attention", x, FREQ, bands)?;
         let conv = if d == 384 { "bands384" } else { "bands512" };
         let rows = input_frames * bands;

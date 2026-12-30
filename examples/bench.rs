@@ -2,7 +2,7 @@
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
 use std::io::Write;
-use stem_fission_core::{Model, Options, Quality, Separator, Stem};
+use stem_fission_core::{Model, Options, Quality, Separator, Stem, Tta};
 
 #[derive(Parser)]
 struct Args {
@@ -10,6 +10,17 @@ struct Args {
     model: Model,
     #[arg(long, default_value = "medium")]
     quality: Quality,
+    /// Refinements per window for Large
+    #[arg(long)]
+    passes: Option<u32>,
+    /// Fraction of a window shared with the next
+    #[arg(long)]
+    overlap: Option<f64>,
+    /// Include both the swapped and inverted inputs
+    #[arg(long)]
+    tta: bool,
+    #[command(flatten)]
+    transforms: Tta,
     #[arg(long, value_delimiter = ',')]
     stems: Vec<Stem>,
     #[arg(long,default_value_t=5,value_parser=clap::value_parser!(u32).range(1..))]
@@ -37,6 +48,12 @@ fn main() -> Result<()> {
     let opt = Options {
         model: args.model,
         quality: Some(args.quality),
+        passes: args.passes,
+        overlap: args.overlap,
+        tta: Tta {
+            swap: args.tta || args.transforms.swap,
+            polarity: args.tta || args.transforms.polarity,
+        },
         stems: args.stems,
         ..Options::default()
     };
@@ -55,10 +72,13 @@ fn main() -> Result<()> {
     times.sort_by(f64::total_cmp);
     let median = (times[(times.len() - 1) / 2] + times[times.len() / 2]) * 0.5;
     println!(
-        "{} {:?} {:?}  median {median:.4} s  {:.2}x real-time",
+        "{} {:?} {:?}  passes={} overlap={} views={}  median {median:.4} s  {:.2}x real-time",
         args.model.to_possible_value().unwrap().get_name(),
         args.quality,
         net.stems(),
+        opt.passes(),
+        opt.overlap(),
+        opt.tta.count(),
         8. / median
     );
     Ok(())

@@ -4,10 +4,10 @@
 
 | Question | Finding |
 | --- | --- |
-| [Does the output match PyTorch?](#matching-pytorch) | The build with optimized kernels matched **419 of 419 WAV files byte for byte** with TTA off. |
+| [Does the output match PyTorch?](#matching-pytorch) | The new CUDA kernels matched **421 of 421 WAV files byte for byte** with TTA off. |
 | [Does TTA average the right outputs?](#checking-tta) | With five Large passes and 0.5 overlap, all four stems matched the average of three independent runs. |
 | [Does separation improve?](#separation-quality) | A MUSDB18-HQ script compares estimates with isolated stems. Five passes with and without TTA have yet to be compared on full songs. |
-| [How fast is inference?](#inference-speed) | The build with optimized kernels ran **1.81–2.25× faster than PyTorch** on the eight-second input at `medium`. |
+| [How fast is inference?](#inference-speed) | At `medium` with TTA off the new DLL ran **1.96–2.42× faster than PyTorch** on the eight-second input and beat the previous DLL in 39 of 40 pairs. |
 | [How much does sharing work help?](#cpu-and-gpu-work) | On long recordings with Small, streaming the filters saved 2.45% at 48 kHz and 5.47% at 192 kHz in paired measurements. |
 
 ## Hardware and software
@@ -24,8 +24,9 @@ The reference was [Meta Stem Fission revision 68b464e](https://github.com/facebo
 | Optimized kernels before the linear fade was simplified | 419 WAV files, timing against PyTorch and v0.2.0 | `d689afd11d47` |
 | Simplified linear fade | Baseline DLL for checking the TTA changes | `6f01998d3156` |
 | Two individual TTA switches | DLL comparison and the five-pass TTA check | `dc489d28b17b` |
+| Fused kernels and tuned projections | 421 WAVs, paired inference timings and TTA | `91eb97cb8c75` |
 
-The figures below apply to the builds indicated. Later changes had separate checks. The complete 419-file comparison and performance measurements have not been repeated on DLL `dc489d28b17b`. The [checksums](#checksums) distinguish builds with the same version string.
+The [checksums](#checksums) distinguish builds with the same version string. Two new regression tests extend the earlier 419-file comparison. The timings and the full 421-WAV comparison preceded the version bump. The local v0.4.0 build contains the same CUDA image `184d0c2386f4`, byte for byte.
 
 ## Matching PyTorch
 
@@ -39,7 +40,7 @@ The basic test covers all combinations of three models and three presets. Each c
 | `v1-Large` | medium, high, highest | vocals, drums, bass, other | 24/24 |
 | `dereverb-v1-Large` | medium, high, highest | vocals, reverb | 12/12 |
 
-The basic 18 cases covered 60 WAVs and 37,286,280 float32 values. The `--sweep` flag adds 126 cases and 359 WAVs for a total of **144 cases, 419 WAVs and 187,835,266 float32 values**.
+The basic 18 cases covered 60 WAVs and 37,286,280 float32 values. The `--sweep` flag adds 128 cases and 361 WAVs for a total of **146 cases, 421 WAVs and 190,925,908 float32 values**.
 
 <details>
 <summary>Additional inputs covered by --sweep</summary>
@@ -57,13 +58,16 @@ The basic 18 cases covered 60 WAVs and 37,286,280 float32 values. The `--sweep` 
 | Streaming CPU resampling at 48 kHz, 1,536,321 frames | Small, Dereverb | 2 | 5 |
 | CPU input and GPU output filtering at 192 and 96 kHz | Small, Dereverb | 2 | 4 |
 | A long pause between two clips with `other` and `vocals` selected | Small | 1 | 2 |
-| Isolated impulse at an STFT boundary, vocals at `high` | Large | 1 | 1 |
+| Isolated impulse at an STFT boundary and 9,000 frames of noise scaled by 2⁻¹³⁰, vocals at `high` | Large | 2 | 2 |
 | Five passes and 0.5 overlap, vocals, 176,401 frames | Large | 1 | 1 |
 | No overlap, 352,801 frames, all stems. 0.99 overlap, 31,000 frames, vocals | Small | 2 | 5 |
+| 1,536,321 frames at 48 kHz, vocals, hop of 50,400 samples at 44.1 kHz | Small | 1 | 1 |
 
-Inputs with 504, 512, 1,024 and 1,032 tokens exercise the switches between cuBLASLt and fused encoder projections. For the last three cases the script sets the pass count and hop divisor on the PyTorch object. Reference divisors `1`, `2`, `4` and `100` correspond to overlap fractions `0`, `0.5`, `0.75` and `0.99`. The reference code and weights stay unchanged.
+Inputs with 504, 512, 1,024 and 1,032 tokens exercise the switches between cuBLASLt and fused encoder projections. For the last four cases the script sets the pass count and hop divisor on the PyTorch object. A divisor of `n` corresponds to an overlap fraction of `1 − 1/n` for the tested divisors 1, 2, 4, 7 and 100. The reference code and weights stay unchanged.
 
 </details>
+
+Two cases in the sweep explain why the new DLL can differ from `dc489d28b17b`. On the 48 kHz Small input, a 50,400-sample hop ends partway through the 147 phases of the input filter. The old DLL differed from Meta in 2,853,290 of 3,072,642 vocal samples. The new filter finishes each partial period before advancing. On the 9,000-frame input scaled by 2⁻¹³⁰, Large needs a separate FP32 rounding when it halves the correction before adding it. The old DLL differed in 8,195 of 18,000 samples after three passes. Both cases now match Meta exactly.
 
 An exact comparison requires the same decoded PCM. Rust uses Symphonia. The reference reads ordinary WAVs with its own code and uses TorchCodec for compressed formats. MP3, AAC and Vorbis decoders may differ in sample values and boundaries. A different GPU, different library versions or PyTorch math settings can also change the low bits.
 
@@ -75,11 +79,17 @@ For each selected stem, let `F` denote ordinary separation, `S` a channel swap a
 (F(x) + S(F(S(x))) - F(-x)) / 3
 ```
 
-With one transform, the program averages the original estimate and the corresponding restored estimate. Every run uses the same overlap and pass count. With five passes and full TTA, averaging uses the fifth estimate from each of three independent runs.
+With one transform, the program averages the original estimate and the corresponding restored estimate. Every variant uses the same overlap and pass count. With five passes and full TTA, averaging uses the fifth estimate from each variant.
+
+The [window loop](src/lib.rs) processes variants together. They have separate overlap buffers and resampling histories. The [encoder and adapters](src/gpu/separator.rs) run again only if the BF16 input differs bit for bit from the preceding variant of the same window. When L = R, swapping the channels reproduces the original. When L = −R, the swap and inversion produce the same input. A bitwise check across the entire recording, including the sign of zero, allows those pairs to share a prediction. Each term still uses its own inverse transform. Addition order and progress counts stay the same.
 
 | Check | How the reference was obtained | Result |
 | --- | --- | --- |
 | [Small at 48 kHz](tests/cuda.rs), 288,011 frames, 0.25 overlap | Run the original signal, swapped channels and inverted input independently. Restore channel order and polarity. | Vocals and bass matched bit for bit with either transform and with both. Window progress was also checked. |
+| [Large and Dereverb at 44.1 kHz](tests/cuda.rs), 0.5 overlap | Average three independent PyTorch runs. Large uses two 6,247-frame inputs with L = R and L = −R. Dereverb uses 74,251 frames with equal channel power but different signals. | Five-pass vocals and both Dereverb tracks matched bit for bit. All three variants counted toward progress. |
+| Full TTA on 32 s inputs with pauses, Small at 48 and 192 kHz and Dereverb at 96 kHz | Compare with three independent PyTorch runs. The 48 kHz input uses a hop divisor of seven, the other two use two. | All 73,733,148 float32 values across ten output tracks matched. |
+| Window boundaries in Small and Large at 44.1 and 48 kHz | Test lengths one sample either side of a hop and exactly on it, no overlap, TTA, mono, opposite channels and signed zeros. Average the corresponding independent Meta runs for each mode. | All 15,232,876 float32 values on 38 tracks matched. |
+| Packaged Windows CLI, Large vocals, 48 kHz, 200,103 stereo frames | Use five passes, 0.5 overlap and both TTA transforms. Save the average of three independent PyTorch runs as a WAV. | The entire WAV matched byte for byte. |
 | Large at 44.1 kHz, 189,893 frames, **5 passes and 0.5 overlap** | Compare full TTA through the [Python DLL wrapper](tests/musdb.py) with the average of three independent five-pass runs. | All 1,519,144 float32 values across four stems matched. |
 | Small at 44.1 kHz, nine signals | Compare DLLs `6f01998d3156` and `dc489d28b17b` at overlap values of 0, one shared sample, 0.02, 0.5, 0.75 and 0.99. Also compare all three TTA settings at 0.5. | All 18,163,512 float32 values across 36 output tracks matched. |
 
@@ -167,7 +177,32 @@ To estimate the TTA effect, compare `pass5-tta` with `pass5`, for example. Subtr
 
 The [timing script](tests/benchmark.py) runs PyTorch first, then the DLL through `ctypes`. Both receive the same [synthetic stereo signal](examples/bench.rs) of eight seconds at 44.1 kHz. Each series starts with one warm-up. Times are medians with weights already loaded. Calls are synchronized with CUDA.
 
-Timing covers `StemSeparator.separate` or `sf_separate` through availability of the PCM in system memory, including transfers and combining windows. It excludes loading weights, decoding and writing WAVs. After each call, including warm-up, the script separately checks stem order and every PCM bit against the first PyTorch result. The last column divides audio duration by DLL time.
+Timing covers `StemSeparator.separate` or `sf_separate` through availability of the PCM in system memory, including transfers and combining windows. It excludes loading weights, decoding and writing WAVs. After each call, including warm-up, the script separately checks stem order and every PCM bit against the first PyTorch result.
+
+### Inference with the new kernels
+
+We compared DLL `91eb97cb8c75` with the previous DLL `dc489d28b17b` at identical settings. Both were resident in the same process, with call order alternating between pairs. Time change is the ratio of new to previous median time minus one. The final column counts pairs in which the new DLL was faster. The speedup relative to PyTorch is separate.
+
+For Large vocals with 0.5 overlap, four extra passes increased median time from 0.9745 to 4.6643 s. The difference between the one-pass and five-pass medians gives 0.922 s per additional pass over the eight-second clip, down from 0.973 s with the previous DLL. This estimate uses whole-call timings. Passes four and five reuse the third learned embedding, but each still consumes the preceding waveform.
+
+#### 0.5 overlap, TTA off
+
+| Model and stems | Passes | PyTorch, s | Previous DLL, s | New DLL, s | vs PyTorch | Time change | Faster pairs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Small, all | 1 | 0.4952 | 0.2164 | 0.2047 | 2.42× | −5.43% | 9/10 |
+| Dereverb, both | 1 | 1.0400 | 0.5607 | 0.5301 | 1.96× | −5.46% | 10/10 |
+| Large, vocals | 1 | 1.9600 | 1.0330 | 0.9745 | 2.01× | −5.66% | 10/10 |
+| Large, vocals | 2 | 3.7831 | 1.9770 | 1.8600 | 2.03× | −5.92% | 8/8 |
+| Large, vocals | 3 | 5.6051 | 2.9159 | 2.7377 | 2.05× | −6.11% | 7/8 |
+| Large, vocals | 4 | 7.4395 | 3.8805 | 3.6533 | 2.04× | −5.85% | 8/8 |
+| Large, vocals | 5 | 9.3469 | 4.9251 | 4.6643 | 2.00× | −5.30% | 8/8 |
+| Large, vocals | 8 | 14.7689 | 7.6773 | 7.2128 | 2.05× | −6.05% | 4/4 |
+| Large, vocals | 10 | 18.5160 | 9.5151 | 8.9117 | 2.08× | −6.34% | 4/4 |
+| Large, all | 1 | 5.6207 | 2.9042 | 2.7248 | 2.06× | −6.18% | 10/10 |
+
+A separate series compared DLL `91eb97cb8c75` with the first fused build `d0ebf2c1d8cc`. On the same Large vocals input without TTA, medians fell from 2.9125 to 2.8503 s (−2.14%) at three passes and from 4.8323 to 4.7180 s (−2.37%) at five. The later build was faster in all 20 pairs. Each pair produced identical PCM bits. The changes from these separate comparisons are not additive.
+
+With full TTA on the same input we compared DLL `91eb97cb8c75` to a local [v0.3.0](https://github.com/mryolkis/stem-fission/tree/501b0ce) build without the GUI (`7925b709091f`). Large vocals took 8.0761 s instead of 8.8131 s at three passes and 13.4013 s instead of 14.5408 s at five. The newer build won all 12 pairs with identical PCM bits.
 
 ### Optimized kernels and PyTorch
 
@@ -268,6 +303,19 @@ At 192 kHz, streaming the output on the GPU saved 3.94% while retaining whole-re
 
 ### Interpreting GPU utilization
 
+Nsight Systems traced an eight-second Large vocals call with three passes and 0.5 overlap, after one warm-up. Between the first input padding and the final output, DLL `dc489d28b17b` launched 9,608 CUDA kernels. The new CUDA image `184d0c2386f4` launched 1,707. Across the two windows the new trace contains six refinements, 96 calls to `ff512` and two encoder runs. Feed-forward took 57.0% of aggregate kernel time, the two QKV projections 18.9% and axial attention 14.3%. The matrix dimensions and pass count stayed the same.
+
+Why do extra passes still take time? In one full, uncropped Large window, one separator processes `801 × 256` tokens of width 512 along two axes in each of eight layers. Counting two operations per multiply-add, the QKV, output and feed-forward projections alone take `16 × 801 × 256 × 24 × 512²` operations per pass, about 20.64 TFLOP. The attention products add about 3.55 TFLOP. These counts exclude the encoder shared across passes, the spectral layers and waveform reconstruction.
+
+On the same stereo fixture with all Large stems, one pass, 0.5 overlap and full TTA, launches fell from 29,028 to 3,897. The new code ran the encoder twice for six mel inputs. It computed all 18 separator estimates. The final stem is the residual. These traces measure work on the GPU. The [inference timings](#inference-speed) include CPU work and transfers.
+
+We traced each DLL separately through the C API on that input. The table shows peak active device allocations reported by Nsight Systems. It excludes memory that the driver and allocation pool keep in reserve. Grouping QKV for up to half a window increased the size of the temporary buffer. The full TTA case keeps a separate spectral cache and overlap state for each input variant.
+
+| Large, 0.5 overlap | Previous DLL, MiB | New DLL, MiB |
+| --- | ---: | ---: |
+| Vocals, three passes, TTA off | 2,482.7 | 2,631.9 |
+| All stems, one pass, full TTA | 2,934.0 | 3,670.4 |
+
 Two Nsight Systems traces after warm-up for Small at `medium` measured a total of 4.50–4.72 ms of CPU input preparation and processing of the previous block for 32 s at 44.1 kHz, and 44.27–47.31 ms for 32.007 s at 48 kHz. In the latter case GPU kernels overlapped 98.36–98.37% of this CPU work. Across both inputs, kernels ran during 96.89–97.11% of the interval from the first window upload to the final flush. Preparation of the first window preceded that interval.
 
 On the long signals above, `nvidia-smi` was polled every 200 ms during six DLL calls per input. The readings include desktop activity. The device sampling interval can overlap the gap before each call.
@@ -279,9 +327,9 @@ On the long signals above, `nvidia-smi` was polled every 200 ms during six DLL c
 
 The last column shows average logical processor equivalents over the call. Short parallel CPU phases alternate with waiting on the GPU. A layer of size 8,832 × 512 × 2,048 with FP32 inputs ready took 34.15 ms on 16 CPU threads and 0.408 ms on the GPU. Even after rounding to BF16, 5,426 of 18,087,936 values differed. Matrix work stayed on the GPU.
 
-The profiled SM 8.9 build contained `HMMA.16816.F32.BF16` instructions in 35 custom kernels. In five traces on the eight-second input those kernels accounted for 71.3–72.5% of total kernel time. The numerator includes entire launches with their loads and scalar instructions, excluding cuBLASLt. This percentage cannot establish Tensor Core occupancy. Nsight Compute hardware counters were unavailable.
+An earlier SM 8.9 build contained `HMMA.16816.F32.BF16` instructions in 35 custom kernels. In five traces on the eight-second input those kernels accounted for 71.3–72.5% of total kernel time. The numerator includes entire launches with their loads and scalar instructions, excluding cuBLASLt. This percentage cannot establish Tensor Core occupancy. Nsight Compute hardware counters were unavailable.
 
-In a separate CUDA Events test, `ff512` with 8,832 rows and `ff384` with 11,776 rows reached 59.89 and 58.73 TFLOP/s. The best median for a standalone loop of BF16 MMA with FP32 accumulation was 66.01 TFLOP/s. The calculation counts `2 × M × N × K` operations per matrix multiplication. These are individual kernel measurements.
+Before the feed-forward rewrite, a separate CUDA Events test of `ff512` with 8,832 rows and `ff384` with 11,776 rows reached 59.89 and 58.73 TFLOP/s. The best median for a standalone loop of BF16 MMA with FP32 accumulation was 66.01 TFLOP/s. The calculation counts `2 × M × N × K` operations per matrix multiplication. These are individual kernel measurements.
 
 ## Reproducing the measurements
 
@@ -304,10 +352,10 @@ Tests marked `--ignored` require a GPU, CUDA libraries and weights. The first co
 ```powershell
 cargo test --release --locked --test cuda tta_matches_independent_runs -- --ignored --exact
 cargo test --release --locked -- --ignored --test-threads=1
-cargo run --release --locked --example bench -- --model v1-Large --stems vocals --quality medium --runs 9
+cargo run --release --locked --example bench -- --model v1-Large --stems vocals --passes 5 --overlap 0.5 --runs 9
 ```
 
-The [CUDA tests](tests/cuda.rs) contain 20 PCM checksums for all models at `medium` on impulses at 48 and 44.1 kHz. The [`resample_bits` test](src/gpu/audio.rs) checks another 14 digests for sample rate conversion. These reference values were produced on the system above.
+The [CUDA tests](tests/cuda.rs) contain 20 PCM checksums for all models at `medium` on impulses at 48 and 44.1 kHz, plus four for full TTA. The [`resample_bits` test](src/gpu/audio.rs) checks another 14 digests for sample rate conversion. These reference values were produced on the system above.
 
 ### Python environment
 
@@ -333,10 +381,24 @@ Running `parity.py` alone checks 18 cases. The `--sweep` flag includes them and 
 ```powershell
 python tests/parity.py ..\stem-fission-reference --sweep
 cargo build --release --locked --lib --example bench
-python tests/benchmark.py ..\stem-fission-reference --quality medium --runs 9
-python tests/benchmark.py ..\stem-fission-reference --quality high --runs 3
-python tests/benchmark.py ..\stem-fission-reference --quality highest --runs 3
-python tests/benchmark.py ..\stem-fission-reference --stream --runs 6
+python tests/benchmark.py ..\stem-fission-reference --quality medium --runs 10
+python tests/benchmark.py ..\stem-fission-reference --quality highest --runs 4
+python tests/benchmark.py ..\stem-fission-reference --tta --runs 4
+python tests/benchmark.py ..\stem-fission-reference --stream --runs 4
+python tests/benchmark.py ..\stem-fission-reference --stream --tta --runs 3
+```
+
+Use `--passes` to time Large vocals at a fixed overlap. Add `--all-stems` to measure all four outputs or `--tta` for both transforms. The default `medium` preset uses 0.5 overlap and `--quality highest` uses 0.75. The optional `--baseline` takes a second DLL built with the same C API. The script keeps both models in VRAM, alternates call order and checks both against PyTorch. Omit that option to load one model at a time.
+
+```powershell
+python tests/benchmark.py ..\stem-fission-reference --passes 2 3 4 5 --runs 8
+python tests/benchmark.py ..\stem-fission-reference --passes 8 10 --runs 4
+python tests/benchmark.py ..\stem-fission-reference --stream --passes 3 5 --runs 3
+python tests/benchmark.py ..\stem-fission-reference --stream --passes 3 --all-stems --runs 3
+python tests/benchmark.py ..\stem-fission-reference --passes 3 5 --all-stems --runs 4
+python tests/benchmark.py ..\stem-fission-reference --passes 2 3 4 5 --tta --runs 4
+python tests/benchmark.py ..\stem-fission-reference --passes 5 --tta --mono --runs 4
+python tests/benchmark.py ..\stem-fission-reference --passes 5 --all-stems --tta --runs 3 --baseline ..\previous\stem_fission_core.dll
 ```
 
 ## Technical notes
@@ -345,21 +407,40 @@ python tests/benchmark.py ..\stem-fission-reference --stream --runs 6
 
 - [Model loading](src/gpu/mod.rs) packs output projection and decoder filter weights once into the layout used by Tensor Core instructions. All models can reuse pinned buffers for large matrices. Separate CPU threads prepare cuDNN and cuBLASLt while FFT plans are created and weights are uploaded.
 - The [encoder](src/gpu/encoder.rs) combines LayerNorm and feature pooling. Intermediate layers pool features before normalization. The final layer pools the normalized result. Custom SwiGLU projections start at 512 tokens and QKV projections above 1,024. Smaller shapes retain cuBLASLt to preserve the reduction order.
+- [GELU and SiLU](src/gpu/kernels.cu) use two 128 KiB tables indexed by the BF16 input bits. SwiGLU rounds SiLU to BF16 before the product. Small's convolution keeps its sigmoid in FP32 through the product.
 - [Attention](src/gpu/attention.cuh) uses shared memory freed at the end of the computation to write results in 16-byte vectors. [Projection kernels](src/gpu/projection.cuh) reuse shared memory for the matrix product and subsequent RMSNorm. The decoder alternates between two strips of 66 frequency bins. Matrix operations use BF16 with FP32 accumulation.
 - The [window code](src/lib.rs) computes the hop in samples as `352800 − round(352800 × overlap)`. The linear fade length is bounded by the overlap and by 35,280 samples. It is zero for zero or one shared sample. The [CUDA kernel](src/gpu/kernels.cu) accumulates windows in order in a ring buffer, rounding the product, sum and division separately.
 
 ### Preserving the order of operations
 
-The [separator](src/gpu/separator.rs) reuses spectral features only on the first pass, for a hop divisible by 441 samples, when all five STFT frames needed for the two convolutions lie fully inside both windows. Subsequent passes see different inputs. The final layer retains the necessary attention queries with margins for convolution and inverse STFT while keeping all keys and values. Grouping sequences reduced the intermediate buffer for the 2,048-wide GELU layer in Large from 801 to 34.5 MiB.
+When a recording ends one sample past a hop, the final window can contain just one real sample at position zero. If a fade is active, its weight there is exactly zero. The separator emits the pending sum from previous windows and reports all requested passes without running the network on that window. The first window and windows without a fade still run normally.
 
-[Linear layers](src/gpu/linear.rs) keep the original matrix shape for cuBLASLt algorithm selection and the same workspace limit. cuFFT plan dimensions stay unchanged. Reconstruction after the inverse FFT normalizes before applying the window function. This was checked at amplitudes down to 2⁻¹³⁰.
+The first 176,401 stereo frames of the test input have this property at 0.5 overlap. With five Large vocals passes and TTA off, the median fell from 4.4718 to 2.3153 s (−48.22%) across five pairs. PyTorch took 9.2167 s. The new DLL won all five pairs and every PCM bit matched PyTorch. This saving is specific to the boundary case.
+
+The [separator](src/gpu/separator.rs) computes the first spectrum once per window for all selected Large networks. It reuses spectral features across windows only on the first pass, for a hop divisible by 441 samples, when all five STFT frames needed for the two convolutions lie fully inside both windows. Each refinement needs the preceding waveform. The [synthesis kernel](src/gpu/kernels.cu) applies the mixture correction immediately after overlap-add and stores both estimates until the final pass. The last layer retains the necessary attention queries with margins for convolution and inverse STFT while keeping all keys and values.
+
+The [feed-forward kernel](src/gpu/feed_forward.cuh) keeps 64 tokens and one strip of GELU activations in 96 KiB of shared memory per block. It combines the output projection, residual additions, RMSNorm and both feed-forward products. Each warp loads the next weight fragment while computing the current product. The shared-memory column permutation repeats every eight rows, so each thread computes it once for all eight copies.
+
+The kernel fetches the first weights of the second projection while looking up GELU. It keeps the activations in registers until every warp has finished reading the previous strip. The second product accumulates in FP32 in channel order. For Small at 201 frames the reference uses two partitions of 768 channels. The kernel rounds the first partial result to BF16 and adds it after applying the bias to the second.
+
+Large projects Q, K and V for up to 128 bands at a time on the time axis and 401 frames on the frequency axis. Each group contains complete independent sequences, so attention sees every key. Each [projection block](src/gpu/projection.cuh) covers 64 rows and 128 columns for two adjacent heads. Two such blocks share a gate calculation for 128 rows.
+
+The spectral encoder groups 41 frames for Small and 34 for Large and Dereverb. All spectral decoders group 41 frames. A [single kernel](src/gpu/feed_forward.cuh) combines the output projection, RMSNorm, the gated feed-forward layer and the residual addition. It keeps the intermediate activations in 48 KiB of shared memory for Small and 72 KiB for the other models. The products still round to BF16 at the original boundaries.
+
+[Linear layers](src/gpu/linear.rs) keep the original matrix shape for cuBLASLt algorithm selection and the same workspace limit. cuFFT plan dimensions stay unchanged. Reconstruction normalizes the inverse FFT before applying the window. Large rounds the mixture correction to FP32 after halving it and before adding it to either estimate. A fused multiply-add can change subnormal values and propagate the difference to later passes.
+
+The [input FIR](src/gpu/audio.rs) finishes the current filter period when a window ends between phases. The next span starts at phase zero. For TTA the CPU transforms just the input span and its filter margins. Each variant keeps its own resampled input, spectral cache and overlap state, so TTA can use more memory than a single run.
 
 The [weight loader](src/weights.rs) checks cached files in eight parts split at 64-byte boundaries. It concatenates the eight 32-byte digests in file order and compares the SHA-256 of that sequence against a pinned value. The part digests were derived after full-file SHA-256 verification. On Windows files are protected against writes during reading. The loader packs weights into BF16 while reading, without creating a second copy on disk. The temporary buffer for the Large encoder uses about 1.56 GiB of RAM.
 
 ### Further checks during development
 
-These experiments took place at different stages of development. They are separate from the 419-WAV comparison.
+These experiments took place at different stages of development. They are separate from the 421-WAV comparison.
 
+- The SiLU and GELU tables matched CUDA PyTorch for all 65,280 finite BF16 inputs. On the RTX 4070 the packed SwiGLU product and residual addition matched the scalar operations on all 4,261,478,400 pairs of finite BF16 values.
+- In 32 comparisons with Meta on the three models, one channel contained both signs of zero or the noise scale ranged from 2⁻¹¹⁶ to 2⁻¹⁴⁹. All output bits matched. Large ran with one and three passes.
+- A separate comparison with Meta included two passes for bass, four for drums, six for vocals, residual-only requests, equal or opposite channels and both TTA transforms individually and together. All 23,914,164 float32 values on 44 tracks matched.
+- The new kernels passed Compute Sanitizer `memcheck`, `initcheck`, `synccheck` and `racecheck` in isolated tests with partial tiles and both Small reduction paths. The embedded PTX also passed those numerical smoke tests after JIT compilation on this GPU. Assembling the PTX for the other supported targets checked compilation only. When targeting 11 architectures from SM 8.0 through SM 12.1, `ptxas` reported no register spills in the four QKV kernels and the four feed-forward kernels.
 - Automatic filter selection was compared with whole-recording GPU resampling on 1,974 inputs. Streaming was active in 1,476. An additional torchaudio comparison covered 658 inputs. All 5,450,320,012 float32 values matched.
 - Other checks covered 94 inputs near the 16 and 32 s thresholds, 19 inputs with pauses, silence and subnormal values, and 37 inputs with impulses at boundaries. Changing MXCSR rounding and subnormal modes exercised GPU fallback. All four stems matched across eight Small calls on 1,536,321 frames at 48 kHz.
 - The [C client](tests/ffi.c) checks buffer size, cancellation, preservation of the output and handle reuse. Direct writes and the callback path matched at 48 kHz. The [C example](examples/separate.c) produced four WAVs identical to the reference. A separate set of 42 C ABI cases matched PyTorch on all 58,714,482 float32 values.
@@ -437,6 +518,16 @@ These digests identify the measured files. A separate local build may produce a 
 | DLL used to time the optimized kernels | `d689afd11d47b28c56b814965e8b58012bd2f6be6bf12b4de74e0e30bf534374` |
 | DLL before simplifying TTA | `6f01998d3156c67e58f9caba4793bed434371359b3828b575f76f6a9ae1e6734` |
 | DLL used to check five passes with TTA | `dc489d28b17bba2348ac798f127b78fd6c7702a6b107eb2d887cde645dcb69cd` |
+| DLL with fused feed-forward and refinement kernels | `d0ebf2c1d8cc7ce056ca09aee685f097a4c93fc99b715044bed0fe22790e2e37` |
+| DLL with tuned multi-pass and spectral layers | `91eb97cb8c75e7fcf50c6ec3806c0fb3938759d426928336cff9f3bc65f4b335` |
+| CLI for the 421-WAV comparison | `26dc87c781efe2420f1cc10d462f8875d00c565d2f8cc28c120e6014dd2bdbcd` |
+| GUI with the same kernels | `792d7540e27353fe54590637bf91cafcb32236145d6f0e1c289a57ebfc5b0197` |
+| CUDA image shared by this CLI, GUI and DLL | `184d0c2386f42dc1314f2d7616be54578041bf1b081fa259c212eca017e6baa9` |
+| v0.3.0 DLL without the GUI | `7925b709091f06fc580d88e4fa7427e12bca36c5718160a2be22f45a2ed0246f` |
+| Local v0.4.0 DLL | `9c3bd93b8af25c2f52510aa19e83b04235da2362c776b989cf9de2d030da63ad` |
+| Local v0.4.0 CLI | `3c8ca7d231087be4868287314d6f85909467d088a3734ca2c2310904c198401a` |
+| Local v0.4.0 GUI | `a5972a26cbd9285f23317495f3b8a95a8d5b444060fc66ded844225f5557b1a7` |
+| Local v0.4.0 `stem-fission-windows-x64-fused.zip` | `83425f5a2220fba4141b0c97d6049dd085c90268b81000db29e173a656c21a8a` |
 | CUDA image for the 419-WAV comparison | `318ac703a25feaa6a10989b61c52c0412451fc738e002249d70e1021e39b195b` |
 | Shared GUI, CLI and DLL CUDA image after simplifying the linear fade | `8bb8ba79a0fb34f5309188635fd993030878a7de6eda49be90c7c69478e84d75` |
 | Eight-second benchmark PCM, interleaved L/R float32 | `d64378b4b3ed3f00832425f2a36e11cf35c2a68b8380f4f9e4f5d197d7ac0bdf` |
