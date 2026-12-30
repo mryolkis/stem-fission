@@ -1,5 +1,5 @@
 use super::{
-    FORMATS, Language, Studio,
+    FORMATS, Field, Language, Studio,
     art::*,
     job::{Run, stem_name},
 };
@@ -7,7 +7,7 @@ use gpui::{
     ClipboardItem, Context, Div, ExternalPaths, FontWeight, KeyDownEvent, Stateful, Window, div,
     prelude::*, px, relative, rgb,
 };
-use stem_fission_core::{Model, Quality, Stem};
+use stem_fission_core::{Model, Stem, Tta};
 
 const BG: u32 = 0x101116;
 const PANEL: u32 = 0x191a21;
@@ -26,6 +26,30 @@ fn row() -> Div {
 }
 fn col() -> Div {
     div().flex().flex_col()
+}
+
+struct Help(&'static str);
+
+impl Render for Help {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w(px(288.))
+            .p(px(12.))
+            .bg(rgb(TILE))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(rgb(EDGE))
+            .shadow_md()
+            .when(cfg!(windows), |s| s.font_family("Segoe UI"))
+            .text_size(px(13.))
+            .line_height(px(18.))
+            .text_color(rgb(TEXT))
+            .child(self.0)
+    }
+}
+
+fn explain(text: &'static str) -> impl Fn(&mut Window, &mut gpui::App) -> gpui::AnyView {
+    move |_, cx| cx.new(|_| Help(text)).into()
 }
 
 fn heading(label: &'static str, size: f32) -> Div {
@@ -369,134 +393,266 @@ impl Studio {
             .child(output)
     }
 
-    fn settings(&self, compact: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        let space = if compact { px(5.) } else { px(9.) };
-        let enabled = !self.run.running();
-        let model = self.options.model;
-        let models = col()
-            .gap(space)
-            .child(
-                heading(self.lang.text("Model", "Модель"), 17.).mb(px(if compact {
-                    0.
-                } else {
-                    4.
-                })),
-            )
-            .children(
-                [
-                    (
-                        Model::Large,
-                        "Large",
-                        self.lang
-                            .text("Detailed stem separation", "Детальное разделение"),
-                    ),
-                    (
-                        Model::Small,
-                        "Small",
-                        self.lang.text("Faster processing", "Быстрая обработка"),
-                    ),
-                    (
-                        Model::Dereverb,
-                        "Dereverb",
-                        self.lang
-                            .text("Separate vocals and reverb", "Вокал и реверберация"),
-                    ),
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(i, (value, title, details))| {
-                    let active = model == value;
-                    row()
-                        .id(("model", i))
-                        .px(px(15.))
-                        .h(px(if compact { 50. } else { 63. }))
-                        .gap(px(13.))
-                        .rounded(px(11.))
-                        .bg(rgb(if active { 0x302b42 } else { TILE }))
-                        .border_1()
-                        .border_color(rgb(if active { 0xa08be6 } else { EDGE }))
-                        .child(
-                            col()
-                                .flex_1()
-                                .gap(px(1.))
-                                .child(heading(title, 16.))
-                                .child(secondary().child(details)),
-                        )
-                        .when(active, |s| s.child(icon(CHECK, 20., LAVENDER)))
-                        .when(enabled && !active, |s| {
-                            s.cursor_pointer()
-                                .hover(|s| s.bg(rgb(HOVER)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_model(value);
-                                    cx.notify();
-                                }))
-                        })
-                }),
-            );
-        let quality = self
-            .options
-            .quality
-            .unwrap_or_else(|| model.default_quality());
-        let passes = if model == Model::Large && quality != Quality::Medium {
-            3
-        } else {
-            1
+    fn number(&self, field: Field, cx: &mut Context<Self>) -> Stateful<Div> {
+        let enabled =
+            !self.run.running() && (field != Field::Passes || self.options.model == Model::Large);
+        let editing = self.edit.as_ref().filter(|e| e.field == field);
+        let border = match editing {
+            Some(e) if e.value().is_none() => RED,
+            Some(_) => LAVENDER,
+            None => EDGE,
         };
-        let overlap = if quality == Quality::Highest { 75 } else { 50 };
-        let levels = [
-            (Quality::Medium, self.lang.text("Medium", "Среднее")),
-            (Quality::High, self.lang.text("High", "Высокое")),
-            (Quality::Highest, self.lang.text("Highest", "Максимум")),
+        let mut cell = row()
+            .id(("input", field as usize))
+            .w_full()
+            .h(px(35.))
+            .flex_none()
+            .px(px(5.))
+            .justify_center()
+            .overflow_hidden()
+            .rounded(px(6.))
+            .bg(rgb(BG))
+            .border_1()
+            .border_color(rgb(border))
+            .text_size(px(14.))
+            .font_weight(FontWeight::MEDIUM)
+            .when(!enabled, |s| s.opacity(0.55))
+            .when(enabled, |s| {
+                s.cursor_text()
+                    .hover(|s| s.bg(rgb(TILE)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if this.edit.as_ref().is_none_or(|e| e.field != field) && this.finish_edit()
+                        {
+                            this.begin_edit(field);
+                        }
+                        cx.notify();
+                    }))
+            });
+        if let Some(edit) = editing {
+            cell = cell.on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.finish_edit();
+                cx.notify();
+            }));
+            if let Some(pos) = edit.caret {
+                let (left, right) = edit.text.split_at(pos);
+                cell.child(left.to_owned())
+                    .child(div().w(px(1.)).h(px(15.)).bg(rgb(LAVENDER)))
+                    .child(right.to_owned())
+            } else {
+                cell.child(div().bg(rgb(0x51417b)).child(edit.text.clone()))
+            }
+        } else {
+            let cell = cell.child(field.display(&self.options, self.lang));
+            match field {
+                Field::Passes => cell.tooltip(explain(self.lang.text(
+                    "Each pass refines the last result. Only Large supports multiple passes.",
+                    "Каждый проход уточняет предыдущий результат. Несколько проходов доступны только у Large.",
+                ))),
+                Field::Overlap => cell.tooltip(explain(self.lang.text(
+                    "Fraction shared by adjacent 8-second windows. On a long track, 0.99 produces about 50 times as many windows as 0.5.",
+                    "Общая доля соседних окон по 8 с. На длинном треке при 0,99 получается примерно в 50 раз больше окон, чем при 0,5.",
+                ))),
+            }
+        }
+    }
+
+    fn model_selector(&self, cx: &mut Context<Self>) -> Div {
+        let models = [
+            (Model::Large, "Large"),
+            (Model::Small, "Small"),
+            (Model::Dereverb, "Dereverb"),
         ];
-        let segment = row()
-            .h(px(if compact { 36. } else { 42. }))
-            .p(px(4.))
+        row()
+            .h(px(37.))
+            .p(px(3.))
             .gap(px(3.))
             .rounded(px(10.))
             .bg(rgb(BG))
-            .children(
-                levels
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(_, (q, _))| model == Model::Large || *q != Quality::High)
-                    .map(|(i, (q, label))| {
-                        let active = q == quality;
-                        row()
-                            .id(("quality", i))
-                            .justify_center()
-                            .h_full()
-                            .flex_1()
-                            .rounded(px(7.))
-                            .text_size(px(13.))
-                            .text_color(rgb(if active { TEXT } else { SUB }))
-                            .child(label)
-                            .when(active, |s| {
-                                s.bg(rgb(0x403957)).font_weight(FontWeight::SEMIBOLD)
-                            })
-                            .when(enabled && !active, |s| {
-                                s.cursor_pointer()
-                                    .hover(|s| s.bg(rgb(TILE)))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.options.quality = Some(q);
-                                        this.run = Run::Idle;
-                                        cx.notify();
-                                    }))
-                            })
-                    }),
-            );
-        let quality = col()
+            .children(models.into_iter().map(|(model, label)| {
+                let active = self.options.model == model;
+                row()
+                    .id(("model", model as usize))
+                    .justify_center()
+                    .h_full()
+                    .flex_1()
+                    .rounded(px(7.))
+                    .text_size(px(13.))
+                    .text_color(rgb(if active { TEXT } else { SUB }))
+                    .child(label)
+                    .when(active, |s| {
+                        s.bg(rgb(0x403957)).font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!self.run.running(), |s| {
+                        s.cursor_pointer()
+                            .when(!active, |s| s.hover(|s| s.bg(rgb(TILE))))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_model(model);
+                                cx.notify();
+                            }))
+                    })
+            }))
+    }
+
+    fn settings(&self, height: gpui::Pixels, cx: &mut Context<Self>) -> Stateful<Div> {
+        let compact = height < px(742.);
+        let space = if compact { px(3.) } else { px(5.) };
+        let enabled = !self.run.running();
+        let opts = &self.options;
+        let model = opts.model;
+        let lang = self.lang;
+        let model_hint = match model {
+            Model::Large => lang.text("Detailed separation", "Детальное разделение"),
+            Model::Small => lang.text("Faster processing", "Быстрая обработка"),
+            Model::Dereverb => lang.text("Vocals and reverb", "Вокал и реверберация"),
+        };
+        let model_label = lang.text("Model", "Модель");
+        let selector = self.model_selector(cx);
+        let models = if height < px(670.) {
+            row()
+                .gap(px(5.))
+                .child(heading(model_label, 14.).w(px(66.)))
+                .child(selector.flex_1())
+        } else {
+            col()
+                .gap(space)
+                .child(
+                    row()
+                        .justify_between()
+                        .child(heading(model_label, 17.))
+                        .child(secondary().child(model_hint)),
+                )
+                .child(selector)
+        };
+        let overlap = self
+            .edit
+            .as_ref()
+            .filter(|e| e.field == Field::Overlap)
+            .and_then(|e| e.value())
+            .unwrap_or_else(|| opts.overlap());
+        let step = format!("{:.3}", 8. * (1. - overlap));
+        let step = step
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .replace('.', lang.text(".", ","));
+        let hint = format!(
+            "{} {step} {}",
+            lang.text("Window hop", "Шаг окна"),
+            lang.text("s", "с")
+        );
+        let field = |label: &'static str, input| {
+            col()
+                .flex_1()
+                .gap(space)
+                .child(secondary().child(label))
+                .child(input)
+        };
+        let separation = col()
             .gap(space)
-            .child(heading(self.lang.text("Quality", "Качество"), 17.))
-            .child(segment)
             .child(
                 row()
                     .justify_between()
-                    .px(px(3.))
-                    .child(metric(self.lang.text("Passes", "Проходы"), passes))
-                    .child(metric(
-                        self.lang.text("Overlap", "Перекрытие"),
-                        format!("{overlap}%"),
+                    .child(heading(lang.text("Separation", "Разделение"), 17.))
+                    .child(secondary().child(hint)),
+            )
+            .child(
+                row()
+                    .gap(px(14.))
+                    .child(field(
+                        lang.text("Passes", "Число проходов"),
+                        self.number(Field::Passes, cx),
+                    ))
+                    .child(field(
+                        lang.text("Overlap", "Перекрытие"),
+                        self.number(Field::Overlap, cx),
                     )),
+            );
+        let tta = opts.tta;
+        let toggle = |en: &'static str, ru, help, checked, apply: fn(&mut Tta, bool)| {
+            row()
+                .id(en)
+                .tooltip(explain(help))
+                .h(px(if compact { 38. } else { 42. }))
+                .rounded(px(5.))
+                .gap(px(10.))
+                .text_size(px(13.))
+                .child(div().flex_1().child(lang.text(en, ru)))
+                .child(
+                    row()
+                        .w(px(29.))
+                        .h(px(16.))
+                        .p(px(2.))
+                        .rounded_full()
+                        .bg(rgb(if checked { MINT } else { 0x484959 }))
+                        .when(checked, |s| s.justify_end())
+                        .child(div().size(px(12.)).rounded_full().bg(rgb(if checked {
+                            BG
+                        } else {
+                            TEXT
+                        }))),
+                )
+                .when(enabled, |s| {
+                    s.cursor_pointer()
+                        .hover(|s| s.bg(rgb(TILE)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.finish_edit() {
+                                apply(&mut this.options.tta, !checked);
+                                this.run = Run::Idle;
+                                cx.notify();
+                            }
+                        }))
+                })
+        };
+        let enhancements = col()
+            .child(
+                row()
+                    .justify_between()
+                    .mb(space)
+                    .child(heading(lang.text("Enhancements", "Улучшения"), 17.))
+                    .child(tag(format!(
+                        "{} ×{}",
+                        lang.text("Input variants", "Варианты входа"),
+                        tta.count()
+                    ))),
+            )
+            .child(toggle(
+                "TTA",
+                "TTA",
+                lang.text(
+                    "Enable both options below. The output averages three runs after restoring channel order and polarity.",
+                    "Включает оба переключателя ниже. Усредняются три результата после восстановления порядка каналов и полярности.",
+                ),
+                tta.swap && tta.polarity,
+                |tta, v| {
+                    tta.swap = v;
+                    tta.polarity = v;
+                },
+            ))
+            .child(
+                toggle(
+                    "Swap left / right",
+                    "Поменять L/R",
+                    lang.text(
+                        "Run an extra separation with left and right swapped. Restore the channel order before averaging.",
+                        "Добавляет вариант с переставленными левым и правым каналами. Перед усреднением порядок каналов восстанавливается.",
+                    ),
+                    tta.swap,
+                    |tta, v| tta.swap = v,
+                )
+                .pl(px(14.)),
+            )
+            .child(
+                toggle(
+                    "Invert polarity",
+                    "Инверсия полярности",
+                    lang.text(
+                        "Run an extra separation with the sign reversed in both channels. Restore the sign before averaging.",
+                        "Добавляет вариант с обратным знаком сигнала в обоих каналах. Перед усреднением знак восстанавливается.",
+                    ),
+                    tta.polarity,
+                    |tta, v| tta.polarity = v,
+                )
+                .pl(px(14.)),
             );
         let all = model.stems();
         let full = self.options.stems.len() == all.len();
@@ -533,7 +689,7 @@ impl Studio {
                     let color = stem_color(stem);
                     row()
                         .id(stem.name())
-                        .h(px(if compact { 36. } else { 42. }))
+                        .h(px(if compact { 32. } else { 36. }))
                         .flex_1()
                         .px(px(10.))
                         .gap(px(8.))
@@ -579,11 +735,12 @@ impl Studio {
             .child(
                 col()
                     .px(px(26.))
-                    .py(px(if compact { 14. } else { 26. }))
-                    .gap(px(if compact { 12. } else { 24. }))
+                    .py(px(if compact { 14. } else { 20. }))
+                    .gap(px(if compact { 18. } else { 30. }))
                     .flex_none()
                     .child(models)
-                    .child(quality)
+                    .child(separation)
+                    .child(enhancements)
                     .child(stems)
                     .when(!enabled, |s| s.opacity(0.75)),
             )
@@ -671,6 +828,11 @@ impl Studio {
                 self.lang
                     .text("Processing stopped", "Обработка остановлена"),
             ),
+            Run::Idle if self.edit.as_ref().is_some_and(|e| e.value().is_none()) => row()
+                .gap(px(8.))
+                .text_color(rgb(RED))
+                .child(icon(WARNING, 19., RED))
+                .child(self.edit.as_ref().unwrap().field.hint(self.lang)),
             Run::Idle if self.gpu.is_none() => row()
                 .gap(px(8.))
                 .child(icon(WARNING, 19., RED))
@@ -781,7 +943,20 @@ impl Render for Studio {
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
+                if this.edit.is_some() {
+                    this.edit_key(key, cx);
+                    return;
+                }
                 match key.key.as_str() {
+                    "tab" if !this.run.running() => {
+                        let field = if this.options.model == Model::Large {
+                            Field::Passes
+                        } else {
+                            Field::Overlap
+                        };
+                        this.begin_edit(field);
+                        cx.notify();
+                    }
                     "o" if key.modifiers.control && !this.run.running() => {
                         this.choose(window);
                         cx.notify();
@@ -798,7 +973,7 @@ impl Render for Studio {
                     .flex_1()
                     .min_h_0()
                     .child(self.queue(cx))
-                    .child(self.settings(compact, cx)),
+                    .child(self.settings(window.viewport_size().height, cx)),
             )
             .child(self.footer(cx).when(compact, |s| s.h(px(72.))))
     }

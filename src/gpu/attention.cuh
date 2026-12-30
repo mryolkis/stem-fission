@@ -77,7 +77,7 @@ __device__ __forceinline__ void attention(const B *q, const B *kv, const B *bias
     }
     float acc[P / 8][4] = {}, maximum[2] = {-__int_as_float(0x7f800000), -__int_as_float(0x7f800000)},
                   sum[2] = {};
-#pragma unroll(GATED &&BIAS ? 2 : 1)
+#pragma unroll(GATED ? 2 : 1)
     for (int base = 0; base < nk; base += K) {
         asm volatile("cp.async.wait_group 0;");
         __syncthreads();
@@ -218,32 +218,49 @@ __device__ __forceinline__ void attention(const B *q, const B *kv, const B *bias
             }
         }
     }
+    // The last tile never launches another prefetch. Reuse the idle
+    // buffer to transpose each warp's 16 rows into 16-byte vectors.
+    // For audio80 the final QK barrier already released the K half.
+    int scratch = D == 80 ? 0 : 1 - ((nk - 1) / K & 1);
+    B *packed = tiles[scratch] + (threadIdx.x / 32) * 16 * P;
 #pragma unroll
     for (int row = 0; row < 2; row++) {
-        float z = 1.f / sum[row];
-        int r = r0 + 8 * row;
-        if (r >= nq)
-            continue;
-        int token = time_stride ? r * time_stride + batch : batch * nq + r;
-        [[maybe_unused]] B2 g, scale;
-        if constexpr (GATED) {
-            g = __bfloat162bfloat162(gate[token * heads + h]);
-            if (have_gain)
-                scale = __bfloat162bfloat162(gain[h]);
-        }
+        float inv = 1.f / sum[row];
 #pragma unroll
         for (int k = 0; k < D / 8; k++) {
-            int col = k * 8 + pair;
-            B2 value = __floats2bfloat162_rn(acc[k][row * 2] * z, acc[k][row * 2 + 1] * z);
-            if constexpr (GATED) {
-                if (have_gain) {
-                    auto v = *reinterpret_cast<const B2 *>(q + (2 * nk + r) * D + col);
-                    value = __hadd2(value, __hmul2(scale, v));
-                }
-                value = __hmul2(value, g);
-            }
-            *reinterpret_cast<B2 *>(out + (token * heads + h) * D + col) = value;
+            int idx = offset<P>(group + 8 * row, k * 8 + pair);
+            *reinterpret_cast<uint32_t *>(packed + idx) =
+                pack(acc[k][row * 2] * inv, acc[k][row * 2 + 1] * inv);
         }
+    }
+    __syncwarp();
+#pragma unroll
+    for (int i = lane; i < 16 * (D / 8); i += 32) {
+        int row = i / (D / 8), col = i % (D / 8) * 8;
+        int r = r0 - group + row;
+        if (r >= nq)
+            break;
+        int token = time_stride ? r * time_stride + batch : batch * nq + r;
+        union Vec {
+            uint4 v;
+            B2 b[4];
+        } value;
+        value.v = *reinterpret_cast<const uint4 *>(packed + offset<P>(row, col));
+        if constexpr (GATED) {
+            B2 g = __bfloat162bfloat162(gate[token * heads + h]);
+            if (have_gain) {
+                B2 scale = __bfloat162bfloat162(gain[h]);
+                Vec v;
+                v.v = *reinterpret_cast<const uint4 *>(q + (2 * nk + r) * D + col);
+#pragma unroll
+                for (int j = 0; j < 4; j++)
+                    value.b[j] = __hadd2(value.b[j], __hmul2(scale, v.b[j]));
+            }
+#pragma unroll
+            for (int j = 0; j < 4; j++)
+                value.b[j] = __hmul2(value.b[j], g);
+        }
+        *reinterpret_cast<uint4 *>(out + (token * heads + h) * D + col) = value.v;
     }
 }
 

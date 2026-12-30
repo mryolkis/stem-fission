@@ -24,8 +24,9 @@ const FRAMES: usize = 801;
 const FREQ: usize = 1025;
 
 fn output_smem(d: usize) -> u32 {
-    // Two 32-wide BF16 tiles, each with 64 input and d weight rows.
-    (2 * 32 * (64 + d) * size_of::<B>()) as u32
+    // Stage a complete row tile for both the matrix product and RMSNorm.
+    let rows = if d == 384 { 32 } else { 64 };
+    (rows * d * size_of::<B>()) as u32
 }
 
 macro_rules! launch {
@@ -83,18 +84,18 @@ impl Gpu {
             .chain(nets.iter().map(|(ck, _)| *ck))
             .collect();
         // Validate the device before downloading any missing weights.
-        let mut gpu = None;
-        for ck in &files {
-            if !ck.path(&dir).try_exists()? {
-                if gpu.is_none() {
-                    gpu = Some(Self::init(opt, report)?);
-                }
-                ck.download(&dir, report)?;
-            }
-        }
-        // Start verification while CUDA loads. A zero-capacity channel lets
-        // the reader prepare at most one more file during each GPU upload.
         std::thread::scope(|scope| {
+            let mut gpu = None;
+            for ck in &files {
+                if !ck.path(&dir).try_exists()? {
+                    if gpu.is_none() {
+                        gpu = Some(Self::init(opt, report, scope)?);
+                    }
+                    ck.download(&dir, report)?;
+                }
+            }
+            // Start verification while CUDA loads. A zero-capacity channel lets
+            // the reader prepare at most one more file during each GPU upload.
             let (send, recv) = std::sync::mpsc::sync_channel(0);
             scope.spawn(move || {
                 for ck in files {
@@ -105,23 +106,8 @@ impl Gpu {
             });
             let mut gpu = match gpu {
                 Some(gpu) => gpu,
-                None => Self::init(opt, report)?,
+                None => Self::init(opt, report, scope)?,
             };
-            // Both libraries load their engines lazily. Let the CPU do
-            // this during uploads, using independent handles. These queries
-            // run no kernels and real plans are still selected at first use.
-            let stream = gpu.stream.clone();
-            scope.spawn(move || {
-                if stream.context().bind_to_thread().is_ok() {
-                    let _ = Dnn::preload(&stream);
-                }
-            });
-            let ctx = gpu.stream.context().clone();
-            scope.spawn(move || {
-                if ctx.bind_to_thread().is_ok() {
-                    let _ = Blas::preload();
-                }
-            });
             let mut load = |ck: Checkpoint| -> Result<Weights> {
                 report(ck.progress(false))?;
                 let archive = recv.recv()??;
@@ -147,7 +133,14 @@ impl Gpu {
         })
     }
 
-    fn init(opt: &Options, report: &mut Report<'_>) -> Result<Self> {
+    fn init<'s>(
+        opt: &Options,
+        report: &mut Report<'_>,
+        scope: &'s std::thread::Scope<'s, '_>,
+    ) -> Result<Self> {
+        #[cfg(windows)]
+        runtime::driver()?;
+        #[cfg(not(windows))]
         unsafe {
             ensure!(
                 cudarc::driver::sys::is_culib_present(),
@@ -167,6 +160,8 @@ impl Gpu {
         #[cfg(not(windows))]
         let ctx = CudaContext::new(opt.device).context("Cannot open CUDA device")?;
         ctx.bind_to_thread()?;
+        // Windows already loaded and verified all three libraries by path.
+        #[cfg(not(windows))]
         unsafe {
             ensure!(
                 cudarc::cudnn::sys::is_culib_present(),
@@ -193,18 +188,27 @@ impl Gpu {
             include_bytes!(concat!(env!("OUT_DIR"), "/fission.fatbin")).to_vec(),
         ))?;
         use cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES;
-        let (kernels, width): (&[&str], _) = if opt.model == Model::Small {
-            (&["att_out384", "conv_out384", "down_norm", "upsample"], 384)
-        } else {
-            (&["att_out512"], 512)
-        };
-        for &name in kernels {
-            module.load_function(name)?.set_attribute(
+        if opt.model != Model::Small {
+            module.load_function("att_out512")?.set_attribute(
                 CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                output_smem(width) as i32,
+                output_smem(512) as i32,
             )?;
         }
         let blas = Blas::new(&stream)?;
+        // Load both libraries' engines on independent CPU threads during
+        // FFT setup and uploads. The queries run no kernels and leave
+        // plan selection to the first real call.
+        let preload_stream = stream.clone();
+        scope.spawn(move || {
+            if preload_stream.context().bind_to_thread().is_ok() {
+                let _ = Dnn::preload(&preload_stream);
+            }
+        });
+        scope.spawn(move || {
+            if ctx.bind_to_thread().is_ok() {
+                let _ = Blas::preload();
+            }
+        });
         let mel = CudaFft::plan_1d(1024, CUFFT_R2C, 800, stream.clone())?;
         let inputs = if opt.model == Model::Large { 2 } else { 1 };
         let outputs = match opt.model {
@@ -247,14 +251,29 @@ impl Gpu {
         let mut staging = HashMap::new();
         archive.read(report, |name, data| {
             let spec = if self.model == Model::Small { 128 } else { 192 };
-            let group: usize = match (name, self.model) {
-                ("encoder.conv_out.weight", Model::Small) => 32,
-                ("encoder.conv_out.weight", _) => 64,
-                ("decoder.conv_in.weight", Model::Small) => 64,
-                ("decoder.conv_in.weight", _) => 32,
-                _ => 0,
+            let d = if self.model == Model::Small { 384 } else { 512 };
+            let output = match name {
+                "decoder.conv_in.weight" => Some((spec, 9 * d)),
+                "encoder.attention.out.weight" | "decoder.attention.out.weight" => {
+                    Some((spec, spec))
+                }
+                _ if name.ends_with(".attention.out.weight")
+                    || name.ends_with(".conv.proj_out.weight")
+                    || name.ends_with(".proj.weight")
+                        && (name.starts_with("downsample.") || name.starts_with("upsample.")) =>
+                {
+                    Some((d, d))
+                }
+                _ => None,
             };
-            let tensor = if name.ends_with(".attention.bias") {
+            let tensor = if let Some((cols, inner)) = output {
+                ensure!(data.len() == cols * inner, "Invalid projection {name}");
+                let src = self.stream.clone_htod(data)?;
+                let mut packed = self.tensor(data.len())?;
+                launch!(self, "pack_output", data.len().div_ceil(8 * 256), 256;
+                    &src, &mut packed, &(cols as i32), &(inner as i32));
+                packed
+            } else if name.ends_with(".attention.bias") {
                 let keys = if name == "encoder.attention.bias" {
                     FREQ
                 } else if self.model == Model::Small {
@@ -299,7 +318,8 @@ impl Gpu {
                     packed[(k * pitch + out) * 32 + c % 32] = v;
                 }
                 self.stream.clone_htod(&packed)?
-            } else if group != 0 {
+            } else if name == "encoder.conv_out.weight" {
+                let group = if d == 384 { 32 } else { 64 };
                 let pitch = 9 * group;
                 ensure!(data.len().is_multiple_of(pitch));
                 let mut packed = vec![B::ZERO; data.len()];
@@ -311,7 +331,7 @@ impl Gpu {
                     }
                 }
                 self.stream.clone_htod(&packed)?
-            } else if data.len() >= 1 << 20 && self.model != Model::Small {
+            } else if data.len() >= 1 << 20 {
                 // Repeated layer shapes share a pinned buffer. The CPU
                 // fills the next one while PCIe transfers the previous
                 // matrix. Reusing the same buffer waits on its copy event.

@@ -131,6 +131,10 @@ def fixtures(root, sweep):
         isolated[0, 256 * 441 - 1024] = -0.25
         save_wav(root / "isolated.wav", isolated, 44100)
         yield "v1-Large", "high", ["vocals"], ["isolated"]
+        # Explicit pass count and overlap divisor in the reference pipeline.
+        yield "v1-Large", "medium", ["vocals"], ["x176401"], 5, 2
+        yield "v1-Small", "highest", [], ["x352801"], 1, 1
+        yield "v1-Small", "medium", ["vocals"], ["x31000"], 1, 100
 
 
 def check_wav(expected, actual):
@@ -146,10 +150,13 @@ def check_wav(expected, actual):
 
 def compare(root, cli, sweep):
     files = samples = cases = 0
-    for model, quality, stems, names in fixtures(root, sweep):
+    for model, quality, stems, names, *custom in fixtures(root, sweep):
         inputs = [root / f"{name}.wav" for name in names]
         output = root / f"{model}-{quality}-{cases}"
         args = [cli, *inputs, "--model", model, "--quality", quality, "-o", output]
+        if custom:
+            passes, divisor = custom
+            args.extend(["--passes", str(passes), "--overlap", str(1 - 1 / divisor)])
         if stems:
             args.extend(["--stems", *stems])
         # Do not keep both models in VRAM at the same time.
@@ -157,6 +164,8 @@ def compare(root, cli, sweep):
         reference = StemSeparator.from_pretrained(
             model, quality=quality, device="cuda", stems=stems or None
         )
+        if custom:
+            reference.passes, reference.overlap = custom
         for path in inputs:
             x, rate = load_audio(path)
             tracks = reference.separate(x, rate)

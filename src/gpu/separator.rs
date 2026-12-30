@@ -25,7 +25,8 @@ fn signal_frames(pcm: &[Frame]) -> Option<Range<usize>> {
 fn refined_frames(signal: &Range<usize>, step: usize) -> Range<usize> {
     // Each synthesis and analysis pair can reach four more hops.
     // Two length-2048 windows overlap at 4*441 but never at 5*441.
-    signal.start.saturating_sub(4 * step)..(signal.end + 4 * step).min(FRAMES)
+    let spread = 4 * step.min(FRAMES);
+    signal.start.saturating_sub(spread)..(signal.end + spread).min(FRAMES)
 }
 
 // Spectral attention has no time mixing. Reuse its enclosing convolutions
@@ -184,11 +185,12 @@ impl Gpu {
         &self,
         encoded: Option<Encoded>,
         window: Window,
-        passes: usize,
+        inference: crate::Inference,
         result: &mut Estimates,
         dest: usize,
         report: &mut Report<'_>,
     ) -> Result<usize> {
+        let passes = inference.passes;
         let crop = decoder_frames(&window.src);
         let mut ready = window.dst.clone();
         let mut offset = 0;
@@ -215,6 +217,10 @@ impl Gpu {
                 if self.model == Model::Large {
                     let mut src = unsafe { self.stream.alloc::<f32>(4 * WINDOW)? };
                     launch!(self, "refine", WINDOW.div_ceil(256), 256; mix, &mut src, &1i32);
+                    // PyTorch reuses the last learned pass embedding for
+                    // every subsequent refinement of the same estimate.
+                    let embeddings = w["pass_embedding"].len() / self.dimensions().1;
+                    ensure!(embeddings > 0, "Missing pass embedding");
                     for step in 0..passes {
                         pass(step)?;
                         let (spec, input) = self.stft(&src)?;
@@ -229,8 +235,9 @@ impl Gpu {
                             active
                         };
                         let reuse = (step == 0).then_some((&window, &mut *cache));
+                        let embedding = step.min(embeddings - 1) as i32;
                         let bands =
-                            self.band_tokens(w, input, count, reuse, &residuals[0], step as i32)?;
+                            self.band_tokens(w, input, count, reuse, &residuals[0], embedding)?;
                         let decoded = self.transform(w, bands, &residuals, &frames)?;
                         src = self.istft(w, &spec, decoded, frames.start)?;
                         launch!(self, "refine", WINDOW.div_ceil(256), 256; mix, &mut src, &0i32);
@@ -273,7 +280,8 @@ impl Gpu {
                 launch!(self, "overlap", window.src.len().div_ceil(256), 256;
                     &mut samples, &mut channel.pending, &(window.src.start as i32),
                     &(window.src.len() as i32), &((window.dst.start % WINDOW) as i32),
-                    &(emitted as i32), &i32::from(window.first), &i32::from(window.last));
+                    &(emitted as i32), &i32::from(window.first), &i32::from(window.last),
+                    &(inference.fade() as i32));
             }
             // Download only the finalized prefix. With a streaming FIR,
             // dest skips the filter margin kept from the preceding window.
@@ -337,7 +345,7 @@ impl Gpu {
         Ok(residuals)
     }
 
-    // One block completes all channels of 64 tokens, rounds the projection
+    // One block completes all channels of each token, rounds the projection
     // and residual separately, then computes RMSNorm without a temporary.
     fn project_norm(
         &self,
@@ -357,8 +365,8 @@ impl Gpu {
             _ => anyhow::bail!("Unexpected output projection {p}"),
         };
         ensure!(rows.is_multiple_of(64) && input.len() == rows * d && x.len() == input.len());
-        let threads = if d == 384 { 2 * d } else { d };
-        launch!(self, name, rows / 64, threads, output_smem(d);
+        let (tile, threads) = if d == 384 { (32, 384) } else { (64, 1024) };
+        launch!(self, name, rows / tile, threads, output_smem(d);
             input, &w[&format!("{p}.weight")], bias.unwrap_or(scale), x, scale);
         Ok(())
     }
@@ -456,7 +464,7 @@ impl Gpu {
                 &0i32, &0i32);
             drop(kv);
             let mut out = x.slice_mut(start * queries * d..(start + count) * queries * d);
-            launch!(self, project, rows.div_ceil(64), d, output_smem(d);
+            launch!(self, project, rows.div_ceil(64), 2 * d, output_smem(d);
                 &mut att, &w[&format!("{p}.out.weight")], &mut out,
                 &w[&format!("{p}.feed_forward_norm.weight")], &(rows as i32));
             let ff = self.activated(w, &ff_in, att.as_view(), d)?;
@@ -645,7 +653,7 @@ impl Gpu {
                     &mut norm, &(frames as i32));
                 skips.push(x);
                 x = self.tensor(rows * d)?;
-                launch!(self, "down_norm", rows / 64, 768, output_smem(d);
+                launch!(self, "down_norm", rows / 32, 384, output_smem(d);
                     &mut norm, &w[&format!("{p}.proj.weight")], &w[&format!("{p}.proj.bias")],
                     &mut x, &w[&format!("{p}.norm.weight")], &w[&format!("{time}.attention.norm.weight")]);
             } else if strides[i + 1] < strides[i] {
@@ -653,7 +661,7 @@ impl Gpu {
                 let p = format!("upsample.{}.proj", skips.len());
                 let mut up = self.tensor(norm.len())?;
                 debug_assert_eq!(up.len(), 2 * x.len() - bands * d);
-                launch!(self, "upsample", up.len() / d / 64, 768, output_smem(d);
+                launch!(self, "upsample", up.len() / d / 32, 384, output_smem(d);
                     &mut norm, &w[&format!("{p}.weight")], &w[&format!("{p}.bias")],
                     &mut up, &w[&format!("{time}.attention.norm.weight")], &x);
                 x = up;
@@ -700,7 +708,9 @@ impl Gpu {
             "decoder192"
         };
         let mut decoded = self.tensor(frames.len() * bands * spec)?;
-        launch!(self, kernel, frames.len() * bands / 64, spec, output_smem(spec);
+        // The decoder reuses the two padded frequency strips for its output tile.
+        let smem = output_smem(spec).max(2 * 66 * 64 * size_of::<B>() as u32);
+        launch!(self, kernel, frames.len() * bands / 64, 2 * spec, smem;
             &x.slice(frames.start * bands * d..), &w["decoder.conv_in.weight"],
             &w["decoder.conv_in.bias"], &w["decoder.attention.norm.weight"],
             &mut decoded, &(frames.len() as i32));

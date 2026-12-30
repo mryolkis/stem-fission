@@ -12,7 +12,7 @@ static int cancel(size_t done, size_t total, void *user) {
     return 1;
 }
 static int stop_at(size_t done, size_t total, void *user) {
-    assert(total > 3 && done <= total);
+    assert(total >= 3 && done <= total);
     return done == *(size_t *)user;
 }
 
@@ -70,6 +70,28 @@ int main(void) {
         peak = fmaxf(peak, fabsf(out[i]));
     }
     assert(peak > 0.0f);
+    uint32_t tta = SF_TTA_SWAP | SF_TTA_POLARITY;
+    assert(sf_set_inference(NULL, 1, 0.5, 0) == -1);
+    assert(!sf_set_inference(h, 1, 0.5, SF_TTA_SWAP));
+    assert(!sf_set_inference(h, 1, 0.5, SF_TTA_POLARITY));
+    assert(!sf_set_inference(h, 1, 0.5, tta));
+    assert(sf_set_inference(h, 2, 0.5, 0) == -1); // Small is single-pass
+    assert(sf_set_inference(h, 1, 1.0, 0) == -1);
+    assert(sf_set_inference(h, 1, 0.5, 4u) == -1);
+    assert(sf_set_inference(h, 1, 0.5, tta | 4u) == -1);
+    assert(strstr(sf_last_error(), "flags"));
+    assert(sf_set_inference(h, 1, 0.5, 128) == -1);
+    size_t stop = 2;
+    memset(out, 0, sizeof(out));
+    assert(sf_separate(h, input, N, 1, 48000, out, 4 * N, stop_at, &stop) == -1);
+    assert(strstr(sf_last_error(), "Cancelled"));
+    for (size_t i = 0; i < 4 * N; ++i)
+        assert(out[i] == 0.f);
+    assert(!sf_set_inference(h, 1, 0.99, 0));
+    assert(!sf_separate(h, input, N, 1, 48000, out, 4 * N, NULL, NULL));
+    for (size_t i = 0; i < 4 * N; ++i)
+        assert(isfinite(out[i]));
+    assert(!sf_set_inference(h, 1, 0.5, 0));
     check_streaming(h);
     sf_destroy(h);
     puts("C ABI OK");

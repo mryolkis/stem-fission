@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod art;
+mod input;
 mod job;
 #[path = "../../locale.rs"]
 mod locale;
@@ -11,6 +12,7 @@ use gpui::{
     App, Bounds, Context, FocusHandle, TitlebarOptions, Window, WindowBounds, WindowOptions,
     prelude::*, px, size,
 };
+use input::{Edit, Field};
 use job::Run;
 use locale::Language;
 use rfd::FileDialog;
@@ -74,6 +76,7 @@ struct Studio {
     files: Vec<Input>,
     out: PathBuf,
     options: Options,
+    edit: Option<Edit>,
     run: Run,
 }
 
@@ -102,18 +105,20 @@ impl Studio {
             options: Options {
                 model,
                 stems: model.stems().to_vec(),
-                quality: Some(model.default_quality()),
                 ..Default::default()
             },
+            edit: None,
             run: Run::Idle,
         }
     }
 
     fn set_model(&mut self, model: Model) {
         if self.options.model != model {
+            self.edit = None;
             self.options.model = model;
-            self.options.quality = Some(model.default_quality());
             self.options.stems = model.stems().to_vec();
+            self.options.passes = None;
+            self.options.overlap = None;
             self.run = Run::Idle;
         }
     }
@@ -178,7 +183,10 @@ impl Studio {
     }
 
     fn ready(&self) -> bool {
-        !self.files.is_empty() && !self.options.stems.is_empty() && self.gpu.is_some()
+        !self.files.is_empty()
+            && !self.options.stems.is_empty()
+            && self.gpu.is_some()
+            && self.edit.as_ref().is_none_or(|e| e.value().is_some())
     }
 
     fn primary(&mut self, cx: &mut Context<Self>) {
@@ -186,6 +194,7 @@ impl Studio {
             Run::Done(_) => cx.open_with_system(&self.out),
             Run::Running(_) => self.run.cancel(),
             _ if self.ready() => {
+                self.finish_edit();
                 let files = self.files.iter().map(|f| f.path.clone()).collect();
                 self.run = Run::start(self.options.clone(), files, self.out.clone());
                 cx.spawn(async move |this, cx| {

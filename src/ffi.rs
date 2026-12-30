@@ -1,5 +1,5 @@
 //! C ABI. Preconditions and ownership are documented in include/stem_fission.h.
-use crate::{Model, Options, Progress, Quality, Separator, Stem};
+use crate::{Inference, Model, Options, Progress, Quality, Separator, Stem, Tta};
 use anyhow::{Context, Result, anyhow, ensure};
 use clap::ValueEnum;
 use std::{
@@ -79,9 +79,29 @@ pub unsafe extern "C" fn sf_create(
             },
             weights_dir: unsafe { string(dir)? }.map(Into::into),
             device: device as usize,
+            ..Options::default()
         };
         let sep = Separator::new(&opt, &mut |_| Ok(()))?;
         Ok(Box::into_raw(Box::new(sep)))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sf_set_inference(
+    handle: *mut Separator,
+    passes: u32,
+    overlap: f64,
+    flags: u32,
+) -> c_int {
+    guard(-1, || {
+        let sep = unsafe { handle.as_mut() }.context("Null separator")?;
+        ensure!(flags & !0b11 == 0, "Invalid inference flags");
+        let tta = Tta {
+            swap: flags & 1 != 0,
+            polarity: flags & 2 != 0,
+        };
+        sep.inference = Inference::new(sep.model, passes, overlap, tta)?;
+        Ok(0)
     })
 }
 

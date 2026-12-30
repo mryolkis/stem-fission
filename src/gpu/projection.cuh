@@ -57,8 +57,8 @@ __device__ __forceinline__ void q_gate(const B *x, const B *w, const B *bias, B 
 template <int C>
 __device__ __forceinline__ const B *patch(const B *x, const B *w, int k, int start, int row, int frames,
                                          int &valid) {
-    constexpr int width = C == 128 || C == 384 ? 128 : 256;
-    constexpr int group = C == 128 || C == 512 ? 32 : 64;
+    constexpr int width = C == 128 ? 128 : 256;
+    constexpr int group = C == 128 ? 32 : 64;
     int pos = k / group % 9, channel = k / (9 * group) * group + k % group;
     int t = start / width + pos / 3 - 1, bin = start % width + row + pos % 3 - 1;
     valid = row >= 64 || (unsigned(t) < frames && unsigned(bin) < width) ? 16 : 0;
@@ -178,13 +178,18 @@ __device__ __forceinline__ void project(const B *x, const B *weight, const B *bi
                 pair = __floats2bfloat162_rn(v[0], v[1]);
             } else {
                 float2 b = __bfloat1622float2(biases[j]);
-                B a = B(v[0] + b.x), z = B(v[1] + b.y);
+                B a, z;
                 // Bias rounds in the projection. The activation and the
                 // product have separate BF16 rounding points in SwiGLU.
                 if constexpr (P == Post::Gelu) {
-                    a = gelu[__bfloat16_as_ushort(a)];
-                    z = gelu[__bfloat16_as_ushort(z)];
-                } else if constexpr (gate) {
+                    uint32_t indices = pack(v[0] + b.x, v[1] + b.y);
+                    a = gelu[indices & 0xffff];
+                    z = gelu[indices >> 16];
+                } else {
+                    a = B(v[0] + b.x);
+                    z = B(v[1] + b.y);
+                }
+                if constexpr (gate) {
                     const float *u = acc[i / 2][j + 4] + i % 2 * 2;
                     float2 g = __bfloat1622float2(biases[j + 4]);
                     float gx = f(B(u[0] + g.x)), gy = f(B(u[1] + g.y));
@@ -328,103 +333,140 @@ __device__ __forceinline__ float warp_rms(const Four *u, float eps) {
     return rsqrtf((even + odd) / D + eps);
 }
 
-// The block finishes 64 whole rows before RMSNorm. With 384 channels
-// two sets of warps can split the rows without spilling registers.
-// Spectral attention (D=128/192) starts a new residual and can end
-// in a partial tile.
-// The larger axis projections add to the existing residual.
-__host__ __device__ constexpr int output_threads(int d) { return d == 384 ? 2 * d : d; }
-
-template <int D, bool Decoder>
-__device__ __forceinline__ void load_output(B *tile, const B *x, const B *w, int k, int start,
-                                            int remaining) {
+// Each warp reads a 16x16 weight tile directly into the two B
+// fragments of mma.m16n8k16. Pack once at model load. For decoder
+// filters, fold the ordered 3x3 traversal into the same permutation.
+KERNEL pack_output(const B *src, uint4 *packed, int d, int k) {
+    INDEX;
+    if (i >= d * k / 8)
+        return;
+    int row = i / 32 % (d / 16) * 16 + (i % 32) / 4;
+    int col = i / (2 * d) * 16 + i % 4 * 2;
+    union {
+        uint4 v;
+        B b[8];
+    } tile;
 #pragma unroll
-    for (int j = 0; j < (D + 64) * 4; j += output_threads(D)) {
-        int i = threadIdx.x + j;
-        if (i >= (D + 64) * 4)
-            break;
-        int row = i / 4, col = (i % 4) * 8;
-        const B *ptr;
-        int valid;
-        if constexpr (Decoder) {
-            ptr = patch<D == 192 ? 512 : 384>(x, w, k, start, row, remaining, valid);
-        } else {
-            ptr = (row < 64 ? x + row * D : w + (row - 64) * D) + k;
-            valid = D > 192 || row >= 64 || row < remaining ? 16 : 0;
+    for (int j = 0; j < 8; j++) {
+        int c = col + (j / 2 % 2) * 8 + j % 2;
+        if (k != d) {
+            // The archive stores nine adjacent taps per input channel.
+            int group = d == 192 ? 32 : 64;
+            int channel = c / (9 * group) * group + c % group;
+            c = channel * 9 + c / group % 9;
         }
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(smem(tile + offset<32>(row, col))),
-                     "l"(ptr + col), "r"(valid));
+        tile.b[j] = src[(row + j / 4 * 8) * k + c];
     }
-    asm volatile("cp.async.commit_group;");
+    packed[i] = tile.v;
 }
 
 enum class Output { Attention, Conv, Down, Up, Decoder };
 
-// Each block owns entire rows. Ordinary projections finish reading
-// the input before normalizing in place. The decoder reads a wider
-// neighbourhood and writes to a separate buffer.
+// Three adjacent filter positions share the same 66-bin input strip.
+// The two guard bins also handle zero padding at the frequency edges.
+template <int D, int G>
+__device__ __forceinline__ void load_strip(B *mem, const B *x, int step, int row, int frames) {
+    constexpr int width = D == 192 ? 256 : 128, channels = D == 192 ? 512 : 384;
+    int frame = row / width + step % 3 - 1;
+#pragma unroll
+    for (int j = 0; j < 66 * G / 8; j += 2 * D) {
+        int i = j + threadIdx.x;
+        if (i >= 66 * G / 8)
+            break;
+        int r = i / (G / 8), c = i % (G / 8) * 8;
+        int bin = row % width + r - 1;
+        int valid = unsigned(frame) < frames && unsigned(bin) < width ? 16 : 0;
+        auto src = x + (frame * width + bin) * channels + step / 3 * G + c;
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(smem(mem + offset<G>(r, c))),
+                     "l"(src), "r"(valid));
+    }
+    asm volatile("cp.async.commit_group;");
+}
+
+// Projections stage their complete input in shared memory once. The
+// decoder alternates between two strips in the same buffer.
+// After the last MMA the block reuses this space for the row reduction.
 template <int D, Output Op>
 __device__ __forceinline__ void output_norm(const B *x, const B *w, const B *bias, B *residual, const B *norm,
                                             B *out, int rows = 0, const B *extra = nullptr) {
     constexpr bool Decoder = Op == Output::Decoder, Down = Op == Output::Down;
     constexpr bool Bias = Op == Output::Conv || Op == Output::Up;
-    constexpr int tile = (64 + D) * 32, warps = output_threads(D) / 32, groups = (D + 127) / 128;
-    constexpr int height = 64 * D / output_threads(D);
+    constexpr int M = D == 384 ? 32 : 64, N = D == 384 ? 32 : 16;
+    constexpr int warps = D / N, groups = (D + 127) / 128;
+    constexpr int G = D == 192 ? 32 : 64;
+    constexpr int steps = Decoder ? 3 * (D == 192 ? 512 : 384) / G : 1;
+    constexpr int K = Decoder ? 3 * G : D;
     extern __shared__ __align__(16) B mem[];
-    int row = blockIdx.x * 64, lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    int first_row = warp / (D / 32) * height, first_col = warp % (D / 32) * 32;
-    constexpr int K = Decoder ? 9 * (D == 192 ? 512 : 384) : D;
-    if constexpr (!Decoder)
-        x += row * D;
+    int row = blockIdx.x * M, lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    int first_col = warp * N;
     out += row * D;
     residual += row * D;
-    int remaining = Decoder ? rows : rows - row;
-    load_output<D, Decoder>(mem, x, w, 0, row, remaining);
-    float acc[height / 16][4][4] = {};
-#pragma unroll(Decoder ? (D == 192 ? 3 : 1) : D == 384 ? 1 : D == 512 ? 4 : 2)
-    for (int k = 0; k < K; k += 32) {
-        int p = (k / 32) & 1;
-        B *cur = mem + p * tile;
-        asm volatile("cp.async.wait_group 0;");
-        __syncthreads();
-        if (k + 32 < K)
-            load_output<D, Decoder>(mem + (1 - p) * tile, x, w, k + 32, row, remaining);
+    if constexpr (Decoder) {
+        load_strip<D, G>(mem, x, 0, row, rows);
+    } else {
+        x += row * D;
 #pragma unroll
-        for (int t = 0; t < 32; t += 16) {
-            uint32_t a[height / 16][4];
+        for (int j = 0; j < M * D / 8; j += warps * 32) {
+            int i = j + threadIdx.x;
+            int r = i / (D / 8), c = i % (D / 8) * 8;
+            int dest = (c / 64) * M * 64 + offset<64>(r, c % 64);
+            int valid = D > 192 || row + r < rows ? 16 : 0;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(smem(mem + dest)),
+                         "l"(x + i * 8), "r"(valid));
+        }
+        asm volatile("cp.async.commit_group;");
+    }
+    float acc[M / 16][N / 8][4] = {};
+#pragma unroll(Decoder ? 2 : 1)
+    for (int step = 0; step < steps; step++) {
+        if constexpr (Decoder) {
+            asm volatile("cp.async.wait_group 0;");
+            __syncthreads();
+            if (step + 1 < steps)
+                load_strip<D, G>(mem + (1 - step % 2) * 66 * G, x, step + 1, row, rows);
+        }
+#pragma unroll(Decoder ? K / 16 : D <= 192 ? 4 : 8)
+        for (int k = 0; k < K; k += 16) {
+            union {
+                uint4 v;
+                uint32_t b[4];
+            } weights[N / 16];
 #pragma unroll
-            for (int i = 0; i < height / 16; i++) {
-                int idx = offset<32>(first_row + i * 16 + lane % 16, t + lane / 16 * 8);
-                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
-                             : "=r"(a[i][0]), "=r"(a[i][1]), "=r"(a[i][2]), "=r"(a[i][3])
-                             : "r"(smem(cur + idx)));
+            for (int j = 0; j < N / 16; j++) {
+                int i = (step * K + k) / 16 * D * 2 + (first_col / 16 + j) * 32 + lane;
+                weights[j].v = reinterpret_cast<const uint4 *>(w)[i];
+            }
+            if (!Decoder && !k) {
+                asm volatile("cp.async.wait_group 0;");
+                __syncthreads();
             }
 #pragma unroll
-            for (int j = 0; j < 4; j += 2) {
-                int idx =
-                    offset<32>(64 + first_col + j * 8 + lane % 8 + lane / 16 * 8, t + ((lane / 8) % 2) * 8);
-                uint32_t b[4];
+            for (int i = 0; i < M / 16; i++) {
+                int r = i * 16 + lane % 16, c = lane / 16 * 8;
+                int idx = Decoder ? (step % 2) * 66 * G + offset<G>(r + k / G, k % G + c)
+                                  : k / 64 * M * 64 + offset<64>(r, k % 64 + c);
+                uint32_t a[4];
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
-                             : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3])
-                             : "r"(smem(cur + idx)));
+                             : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
+                             : "r"(smem(mem + idx)));
 #pragma unroll
-                for (int i = 0; i < height / 16; i++) {
-                    mma(acc[i][j], a[i], b);
-                    mma(acc[i][j + 1], a[i], b + 2);
+                for (int j = 0; j < N / 16; j++) {
+                    mma(acc[i][2 * j], a, weights[j].b);
+                    mma(acc[i][2 * j + 1], a, weights[j].b + 2);
                 }
             }
         }
     }
     __syncthreads();
 #pragma unroll
-    for (int j = 0; j < 4; j++) {
+    for (int j = 0; j < N / 8; j++) {
         int c = first_col + j * 8 + lane % 4 * 2;
         [[maybe_unused]] float2 b;
         if constexpr (Bias)
             b = __bfloat1622float2(*reinterpret_cast<const B2 *>(bias + c));
 #pragma unroll
-        for (int i = 0; i < height / 8; i++) {
-            int r = first_row + i * 8 + lane / 4;
+        for (int i = 0; i < M / 8; i++) {
+            int r = i * 8 + lane / 4;
             const float *v = acc[i / 2][j] + i % 2 * 2;
             uint32_t pair;
             if constexpr (Bias)
@@ -446,9 +488,9 @@ __device__ __forceinline__ void output_norm(const B *x, const B *w, const B *bia
         if (a * 128 + lane * 4 < D)
             scale[a].v = *reinterpret_cast<const uint2 *>(norm + a * 128 + lane * 4);
 #pragma unroll
-    for (int i = 0; i < (64 + warps - 1) / warps; i++) {
+    for (int i = 0; i < (M + warps - 1) / warps; i++) {
         int r = warp + i * warps;
-        if (r >= 64 || (!Decoder && D <= 192 && row + r >= rows))
+        if (r >= M || (!Decoder && D <= 192 && row + r >= rows))
             break;
         Four u[groups];
 #pragma unroll
@@ -507,7 +549,7 @@ __device__ __forceinline__ void output_norm(const B *x, const B *w, const B *bia
     }
 }
 #define OUT_NORM(Name, D, Op)                                                                                \
-    extern "C" __global__ __launch_bounds__(output_threads(D)) void Name(                                    \
+    KERNEL __launch_bounds__(D == 512 ? 1024 : 384, D == 512 ? 1 : 2) Name(                                 \
         B *x, const B *w, const B *bias, B *residual, const B *norm) {                                       \
         output_norm<D, Output::Op>(x, w, bias, residual, norm, x);                                           \
     }
@@ -516,25 +558,27 @@ OUT_NORM(att_out512, 512, Attention)
 OUT_NORM(conv_out384, 384, Conv)
 #undef OUT_NORM
 
-KERNEL __launch_bounds__(768) down_norm(B *x, const B *w, const B *bias, B *residual, const B *norm,
+KERNEL __launch_bounds__(384, 2) down_norm(B *x, const B *w, const B *bias, B *residual, const B *norm,
                                         const B *next) {
     output_norm<384, Output::Down>(x, w, bias, residual, norm, x, 0, next);
 }
-KERNEL __launch_bounds__(768) upsample(B *x, const B *w, const B *bias, B *residual, const B *norm,
+KERNEL __launch_bounds__(384, 2) upsample(B *x, const B *w, const B *bias, B *residual, const B *norm,
                                        const B *coarse) {
     output_norm<384, Output::Up>(x, w, bias, residual, norm, x, 0, coarse);
 }
 
-KERNEL spectral_norm128(B *x, const B *w, B *residual, const B *norm, int rows) {
+KERNEL __launch_bounds__(256, 2) spectral_norm128(B *x, const B *w, B *residual, const B *norm, int rows) {
     output_norm<128, Output::Attention>(x, w, nullptr, residual, norm, x, rows);
 }
-KERNEL spectral_norm192(B *x, const B *w, B *residual, const B *norm, int rows) {
+KERNEL __launch_bounds__(384, 2) spectral_norm192(B *x, const B *w, B *residual, const B *norm, int rows) {
     output_norm<192, Output::Attention>(x, w, nullptr, residual, norm, x, rows);
 }
 
-KERNEL decoder128(const B *x, const B *w, const B *bias, const B *norm, B *out, int frames) {
+KERNEL __launch_bounds__(256, 2) decoder128(const B *x, const B *w, const B *bias, const B *norm,
+                                            B *out, int frames) {
     output_norm<128, Output::Decoder>(x, w, bias, out, norm, out, frames);
 }
-KERNEL decoder192(const B *x, const B *w, const B *bias, const B *norm, B *out, int frames) {
+KERNEL __launch_bounds__(384, 2) decoder192(const B *x, const B *w, const B *bias, const B *norm,
+                                            B *out, int frames) {
     output_norm<192, Output::Decoder>(x, w, bias, out, norm, out, frames);
 }

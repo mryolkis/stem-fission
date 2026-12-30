@@ -8,7 +8,7 @@ use clap::{
 use locale::Language;
 use std::process::ExitCode;
 use std::{path::PathBuf, time::Instant};
-use stem_fission_core::{Model, Options, Progress, Quality, Stem, process};
+use stem_fission_core::{Model, Options, Progress, Quality, Stem, Tta, process};
 
 #[derive(Parser)]
 #[command(
@@ -27,6 +27,17 @@ struct Cli {
     /// Defaults to medium for v1-Small, highest otherwise
     #[arg(long, value_enum)]
     quality: Option<Quality>,
+    /// Override refinement passes (v1-Large only, e.g. 5)
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    passes: Option<u32>,
+    /// Override window overlap as a fraction from 0 to 0.99
+    #[arg(long, value_parser = locale::overlap)]
+    overlap: Option<f64>,
+    #[command(flatten)]
+    transforms: Tta,
+    /// MSST-style TTA with both channel swap and inverted polarity
+    #[arg(long)]
+    tta: bool,
     /// Writes <output-dir>/<song>/<stem>.wav without overwriting
     #[arg(short = 'o', long, default_value = "separated")]
     output_dir: PathBuf,
@@ -68,6 +79,11 @@ fn command(lang: Language) -> clap::Command {
       --stems <ДОРОЖКИ>...   vocals, drums, bass, other, reverb. По умолчанию все доступные
       --quality <КАЧЕСТВО>   medium, high, highest. Для v1-Small по умолчанию medium,
                              для остальных моделей highest
+      --passes <ЧИСЛО>       Число проходов v1-Large, от 1, например 5
+      --overlap <ДОЛЯ>       Перекрытие окон от 0 до 0.99, например 0.5
+      --tta                  Усреднить оригинал, перестановку каналов и инверсию полярности
+      --tta-swap             Добавить вариант с перестановкой левого и правого каналов
+      --tta-polarity         Добавить вариант с инверсией полярности обоих каналов
   -o, --output-dir <ПАПКА>   Папка результата, по умолчанию separated. Файлы не перезаписываются
       --weights-dir <ПАПКА>  Каталог файлов .pt, по умолчанию кэш Torch Hub
       --device <УСТРОЙСТВО>  Устройство NVIDIA, например cuda, cuda:1 или 0
@@ -89,6 +105,12 @@ fn argument_error(error: &clap::Error) -> String {
         ErrorKind::ArgumentConflict => format!("Повторный или несовместимый параметр {arg}"),
         ErrorKind::ValueValidation if arg.starts_with("--device") => {
             "Укажите устройство CUDA, например cuda, cuda:1 или 0".into()
+        }
+        ErrorKind::ValueValidation if arg == "--overlap" => {
+            format!("Недопустимое перекрытие «{value}». Укажите --overlap от 0 до 0,99")
+        }
+        ErrorKind::ValueValidation if arg == "--passes" => {
+            format!("Для {arg} нужно целое число от 1, получено «{value}»")
         }
         _ if value.is_empty() => format!("Проверьте значение параметра {arg}"),
         _ => format!("Недопустимое значение «{value}» для {arg}"),
@@ -131,10 +153,27 @@ fn run(args: Cli, lang: Language) -> Result<()> {
     let options = Options {
         model: args.model,
         quality: args.quality,
+        passes: args.passes,
+        overlap: args.overlap,
+        tta: Tta {
+            swap: args.tta || args.transforms.swap,
+            polarity: args.tta || args.transforms.polarity,
+        },
         stems: args.stems,
         weights_dir: args.weights_dir,
         device: args.device,
     };
+    if options.passes.is_some() || options.overlap.is_some() || options.tta.count() > 1 {
+        eprintln!(
+            "{} {} · {} {} · {} {}",
+            lang.text("Passes", "Проходы"),
+            options.passes(),
+            lang.text("Overlap", "Перекрытие"),
+            options.overlap(),
+            lang.text("Input variants", "Варианты входа"),
+            options.tta.count(),
+        );
+    }
     let start = Instant::now();
     let mut timer = start;
     process(&options, &args.songs, &args.output_dir, &mut |event| {
@@ -202,6 +241,26 @@ mod tests {
             let args = Cli::from_arg_matches(&matches).unwrap();
             assert_eq!(args.stems, [Stem::Bass, Stem::Vocals]);
             assert_eq!(args.device, 1);
+        }
+    }
+
+    #[test]
+    fn custom_settings_and_bounds() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(
+                ["stem-fission", "mix.wav"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        let custom = parse(&["--passes", "5", "--overlap", "0,99", "--tta"]).unwrap();
+        assert_eq!((custom.passes, custom.overlap), (Some(5), Some(0.99)));
+        assert!(custom.tta);
+        let standalone = parse(&["--tta-polarity", "--overlap", "0"]).unwrap();
+        assert_eq!(standalone.overlap, Some(0.));
+        assert!(standalone.transforms.polarity && !standalone.transforms.swap);
+        for (flag, value) in [("--passes", "0"), ("--overlap", "NaN"), ("--overlap", "1")] {
+            assert!(parse(&[flag, value]).is_err());
         }
     }
 

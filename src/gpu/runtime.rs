@@ -136,6 +136,23 @@ fn loaded(dll: &str) -> Result<Option<PathBuf>> {
     }
 }
 
+// Avoid probing every CUDA toolkit name just to check the driver.
+// Keep the system driver loaded for cudarc's process lifetime.
+pub(super) fn driver() -> Result<()> {
+    let name = "nvcuda.dll";
+    if loaded(name)?.is_none() {
+        let handle = unsafe {
+            LoadLibraryExW(
+                wide(Path::new(name)).as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        ensure!(!handle.is_null(), "NVIDIA CUDA driver not found");
+    }
+    Ok(())
+}
+
 pub(super) fn load(report: &mut Report<'_>) -> Result<()> {
     static READY: Mutex<bool> = Mutex::new(false);
     let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());

@@ -65,9 +65,13 @@ struct Moments {
 __device__ __forceinline__ float2 layer_stats(const float *v, int n, int d) {
     Moments m = {};
 #pragma unroll
-    for (int j = 0; j < 12; ++j)
-        if (j < n)
+    for (int j = 0; j < 8; ++j)
+        m.push(v[j]);
+    if (n == 12) {
+#pragma unroll
+        for (int j = 8; j < 12; ++j)
             m.push(v[j]);
+    }
 #pragma unroll
     for (int k = 16; k; k /= 2) {
         Moments hi = {__shfl_down_sync(0xffffffff, m.mean, k), __shfl_down_sync(0xffffffff, m.ss, k),
@@ -126,9 +130,12 @@ __device__ __forceinline__ Quad add4(Quad a, Quad b) {
 
 // Keep the rounded residual for pooling and the next skip connection.
 // The projection buffer can then hold the normalized input.
-KERNEL layer_norm(B *input, const B *weight, const B *bias, B *output, int d, int add) {
+KERNEL layer_norm(B *input, const B *weight, const B *bias, B *output, int d, int add, B *features,
+                  int layers, int layer) {
+    __shared__ __align__(16) B tile[1280];
     int c = threadIdx.x * 4, i = blockIdx.x * d + c;
     float v[12];
+    Quad w[3], b[3];
     int n = (c + 1024 < d) ? 12 : 8;
 #pragma unroll
     for (int p = 0; p < 3; p++) {
@@ -138,6 +145,10 @@ KERNEL layer_norm(B *input, const B *weight, const B *bias, B *output, int d, in
                 x = add4(x, get4(output + i + p * 512));
                 put4(input + i + p * 512, x);
             }
+            if (layer >= 0 && layer + 1 != layers)
+                put4(tile + c + p * 512, x);
+            w[p] = get4(weight + c + p * 512);
+            b[p] = get4(bias + c + p * 512);
 #pragma unroll
             for (int j = 0; j < 4; j++)
                 v[p * 4 + j] = f(x.b[j]);
@@ -147,13 +158,31 @@ KERNEL layer_norm(B *input, const B *weight, const B *bias, B *output, int d, in
 #pragma unroll
     for (int p = 0; p < 3; p++) {
         if (p * 4 < n) {
-            Quad a = get4(weight + c + p * 512), b = get4(bias + c + p * 512), y;
+            Quad y;
 #pragma unroll
             for (int j = 0; j < 4; j++)
-                y.b[j] = f(a.b[j]) * ((v[p * 4 + j] - s.x) * s.y) + f(b.b[j]);
+                y.b[j] = f(w[p].b[j]) * ((v[p * 4 + j] - s.x) * s.y) + f(b[p].b[j]);
             put4(output + i + p * 512, y);
+            if (layer + 1 == layers)
+                put4(tile + c + p * 512, y);
         }
     }
+    if (layer < 0)
+        return;
+    // Earlier layers pool the residual, already visible after layer_stats.
+    // Only the last layer pools the just-normalized values.
+    if (layer + 1 == layers)
+        __syncthreads();
+    int width = d / 128, index = blockIdx.x * 128 + threadIdx.x;
+    const B *x = tile + threadIdx.x * width;
+    float even = f(x[0]), odd = f(x[1]);
+    if (width == 10) {
+        even += f(x[8]);
+        odd += f(x[9]);
+    }
+    even = (even + f(x[4])) + (f(x[2]) + f(x[6]));
+    odd = (odd + f(x[5])) + (f(x[3]) + f(x[7]));
+    features[((index / 1024) * layers + layer) * 1024 + index % 1024] = (even + odd) * (1.f / width);
 }
 
 KERNEL start_axis(const B *input, const B *cache, B *save, B *x, B *out, const B *bias, const B *weight,
@@ -350,21 +379,6 @@ KERNEL transpose_bias(const B *x, const B *bias, B *out, int rows, int d) {
     for (int j = 0; j < 32; j += 8)
         if (r0 + b + j < rows)
             out[(r0 + b + j) * d + c0 + a] = __hadd(tile[a][b + j], bias[c0 + a]);
-}
-
-KERNEL pool(const B *x, B *features, int d, int layers, int layer, int count) {
-    INDEX;
-    if (i >= count)
-        return;
-    x += i * d;
-    float a = f(x[0]), b = f(x[1]);
-    if (d == 10) {
-        a += f(x[8]);
-        b += f(x[9]);
-    }
-    a = (a + f(x[4])) + (f(x[2]) + f(x[6]));
-    b = (b + f(x[5])) + (f(x[3]) + f(x[7]));
-    features[((i / 1024) * layers + layer) * 1024 + i % 1024] = (a + b) * (1.f / d);
 }
 
 KERNEL interpolate(const B *src, B *out, int layers, int steps) {
@@ -932,11 +946,10 @@ KERNEL refine(const float2 *mix, float2 *src, int first) {
 // partial sums in a ring. Copy finalized samples only once per track.
 // The two FP32 operations must round separately, like the CPU reference.
 KERNEL overlap(float2 *samples, float *pending, int begin, int count, int offset, int emit, int first,
-               int last) {
+               int last, int ramp) {
     INDEX;
     if (i >= count)
         return;
-    constexpr int ramp = N / 10;
     int t = begin + i;
     float gain = 1.f;
     if (!first && t < ramp)

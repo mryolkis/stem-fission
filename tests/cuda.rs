@@ -1,7 +1,7 @@
 //! Opt-in tests use the published checkpoints and the real GPU.
 use anyhow::Result;
 use sha2::{Digest, Sha256};
-use stem_fission_core::{Model, Options, Progress, Quality, Separator, Stem};
+use stem_fission_core::{Model, Options, Progress, Quality, Separator, Stem, Tta};
 
 #[test]
 #[ignore = "golden PCM for RTX 4070, Windows and official checkpoints"]
@@ -165,4 +165,78 @@ fn cancel_before_upload() {
         Ok(())
     });
     assert_eq!(result.err().unwrap().to_string(), "cancelled before upload");
+}
+
+#[test]
+#[ignore = "requires CUDA and the v1-Small weights"]
+fn tta_matches_independent_runs() -> Result<()> {
+    // Odd frame count, a non-native rate and multiple output spans.
+    let rate = 48000;
+    let mut x = vec![[0.0, 0.0]; 6 * rate as usize + 11];
+    for i in (0..x.len()).step_by(113) {
+        x[i] = [0.125, -0.75];
+    }
+    let opts = Options {
+        model: Model::Small,
+        overlap: Some(0.25),
+        stems: vec![Stem::Vocals, Stem::Bass],
+        ..Default::default()
+    };
+    let mut plain = Separator::new(&opts, &mut |_| Ok(()))?;
+    let mut runs = Vec::new();
+    for mode in 0..3 {
+        let transform = |frame: &mut [f32; 2]| match mode {
+            1 => frame.swap(0, 1),
+            2 => *frame = [-frame[0], -frame[1]],
+            _ => {}
+        };
+        let mut input = x.clone();
+        input.iter_mut().for_each(transform);
+        let mut tracks = plain.separate(&input, rate, &mut |_| Ok(()))?;
+        for (_, track) in &mut tracks {
+            track.iter_mut().for_each(transform);
+        }
+        runs.push(tracks);
+    }
+    drop(plain);
+
+    for (swap, polarity, indices) in [
+        (true, false, &[0usize, 1][..]),
+        (false, true, &[0, 2][..]),
+        (true, true, &[0, 1, 2][..]),
+    ] {
+        let mut augmented = Separator::new(
+            &Options {
+                tta: Tta { swap, polarity },
+                ..opts.clone()
+            },
+            &mut |_| Ok(()),
+        )?;
+        let chunks = 2 * indices.len();
+        let mut progress = Vec::new();
+        let result = augmented.separate(&x, rate, &mut |event| {
+            if let Progress::Chunk { done, total } = event {
+                assert_eq!(total, chunks);
+                progress.push(done);
+            }
+            Ok(())
+        })?;
+        assert_eq!(progress, (0..=chunks).collect::<Vec<_>>());
+        assert_eq!(result.len(), opts.stems.len());
+        for (i, (stem, track)) in result.iter().enumerate() {
+            assert_eq!(*stem, opts.stems[i]);
+            assert_eq!(track.len(), x.len());
+            let mut sum = vec![0f32; x.len() * 2];
+            for &j in indices {
+                assert_eq!(runs[j][i].0, *stem);
+                for (acc, sample) in sum.iter_mut().zip(runs[j][i].1.as_flattened()) {
+                    *acc += sample;
+                }
+            }
+            for (&s, v) in track.as_flattened().iter().zip(sum) {
+                assert_eq!(s.to_bits(), (v / indices.len() as f32).to_bits());
+            }
+        }
+    }
+    Ok(())
 }

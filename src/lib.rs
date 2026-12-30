@@ -1,4 +1,32 @@
-//! Native CUDA inference for Meta Stem Fission. Stereo PCM is interleaved.
+//! Separate audio into stereo stems with Meta Stem Fission on CUDA.
+//!
+//! Use [`process`] for a batch of files. For an application that supplies PCM or
+//! chooses a destination for each input, create a [`Separator`] and reuse it.
+//! Creating the separator loads model weights and may download missing files.
+//!
+//! # Extract vocals with five passes and both TTA transforms
+//!
+//! ```no_run
+//! use stem_fission_core::{Frame, Model, Options, Separator, Stem, Tta};
+//!
+//! # fn main() -> anyhow::Result<()> {
+//! let options = Options {
+//!     model: Model::Large,
+//!     passes: Some(5),
+//!     overlap: Some(0.5),
+//!     tta: Tta { swap: true, polarity: true },
+//!     stems: vec![Stem::Vocals],
+//!     ..Options::default()
+//! };
+//! let mut net = Separator::new(&options, &mut |_| Ok(()))?;
+//! let input: Vec<Frame> = vec![[0.0, 0.0]; 44_100];
+//! let tracks = net.separate(&input, 44_100, &mut |_| Ok(()))?;
+//! assert_eq!(tracks[0].0, Stem::Vocals);
+//! assert_eq!(tracks[0].1.len(), input.len());
+//! # Ok(())
+//! # }
+//! ```
+
 mod audio;
 mod ffi;
 mod gpu;
@@ -7,14 +35,19 @@ mod weights;
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use std::path::{Path, PathBuf};
+/// Torch Hub checkpoints directory, honoring `TORCH_HOME` and `XDG_CACHE_HOME`.
 pub use weights::default_dir as default_weights_dir;
 
 const RATE: usize = 44100;
 const WINDOW: usize = 8 * RATE;
+/// One stereo PCM frame in `[left, right]` order.
 pub type Frame = [f32; 2];
+/// A complete recording or stem at its original sample rate.
 pub type Track = Vec<Frame>;
+/// Separated tracks in the order returned by [`Separator::stems`].
 pub type Output = Vec<(Stem, Track)>;
 
+/// Network family. Only [`Model::Large`] performs iterative refinement.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum, Default)]
 pub enum Model {
     #[value(name = "v1-Small")]
@@ -25,12 +58,14 @@ pub enum Model {
     #[value(name = "dereverb-v1-Large")]
     Dereverb,
 }
+/// Starting values for pass count and overlap. See [`Options::passes`] and [`Options::overlap`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum)]
 pub enum Quality {
     Medium,
     High,
     Highest,
 }
+/// Output track identifier. Dereverb returns dry vocals and reverb.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum)]
 pub enum Stem {
     Vocals,
@@ -41,6 +76,7 @@ pub enum Stem {
 }
 
 impl Stem {
+    /// File name without the `.wav` extension and the identifier used by the CLI and C API.
     pub fn name(self) -> &'static str {
         match self {
             Self::Vocals => "vocals",
@@ -53,6 +89,7 @@ impl Stem {
 }
 
 impl Model {
+    /// Available stems in the default output order for this model.
     pub fn stems(self) -> &'static [Stem] {
         use Stem::*;
         match self {
@@ -60,6 +97,7 @@ impl Model {
             _ => &[Vocals, Drums, Bass, Other],
         }
     }
+    /// Small uses `Medium`. Large and Dereverb use `Highest`.
     pub fn default_quality(self) -> Quality {
         if self == Self::Small {
             Quality::Medium
@@ -76,17 +114,138 @@ impl Model {
     }
 }
 
+/// MSST-style test-time augmentation. Each transform includes the original input.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::Args)]
+pub struct Tta {
+    /// Average with a left/right channel swap
+    #[arg(long = "tta-swap", alias = "tta-swap-channels")]
+    pub swap: bool,
+    /// Average with both channels inverted
+    #[arg(long = "tta-polarity", alias = "tta-invert")]
+    pub polarity: bool,
+}
+
+impl Tta {
+    fn views(self) -> impl Iterator<Item = View> {
+        [
+            Some(View::Original),
+            self.swap.then_some(View::Swap),
+            self.polarity.then_some(View::Invert),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// Number of input variants, including the original once and one per enabled transform.
+    pub fn count(self) -> usize {
+        self.views().count()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Original,
+    Swap,
+    Invert,
+}
+
+impl View {
+    // Each transform is its own inverse.
+    fn apply(self, [l, r]: Frame) -> Frame {
+        match self {
+            Self::Original => [l, r],
+            Self::Swap => [r, l],
+            Self::Invert => [-l, -r],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Inference {
+    passes: usize,
+    hop: usize,
+    tta: Tta,
+}
+
+impl Inference {
+    fn new(model: Model, passes: u32, overlap: f64, tta: Tta) -> Result<Self> {
+        ensure!(passes > 0, "Passes must be positive");
+        ensure!(
+            passes == 1 || model == Model::Large,
+            "Only v1-Large supports multiple refinement passes"
+        );
+        ensure!(
+            (0.0..=0.99).contains(&overlap),
+            "Overlap must be between 0 and 0.99"
+        );
+        let hop = WINDOW - (WINDOW as f64 * overlap).round() as usize;
+        Ok(Self {
+            passes: passes as usize,
+            hop,
+            tta,
+        })
+    }
+
+    fn fade(self) -> usize {
+        let n = WINDOW - self.hop;
+        // A one-sample overlap cannot have two zero endpoints.
+        if n < 2 { 0 } else { n.min(WINDOW / 10) }
+    }
+}
+
+/// Settings for one [`Separator`] or a batch passed to [`process`].
+///
+/// By default, Large returns all four stems with three passes, 0.75 overlap and TTA off.
+/// Explicit numeric settings override the corresponding preset values independently.
 #[derive(Clone, Debug, Default)]
 pub struct Options {
+    /// Selects the network weights and available stems.
     pub model: Model,
+    /// Use the model default when omitted.
     pub quality: Option<Quality>,
+    /// Positive refinement count per window. Small and Dereverb accept only 1.
+    pub passes: Option<u32>,
+    /// Fraction of an eight-second window shared with the next, 0 to 0.99.
+    pub overlap: Option<f64>,
+    /// Restore each transformed output and average it with the original estimate.
+    pub tta: Tta,
     /// Empty selects all stems supported by the model.
     pub stems: Vec<Stem>,
+    /// Folder containing the official `.pt` files. Defaults to [`default_weights_dir`].
     pub weights_dir: Option<PathBuf>,
+    /// Zero-based CUDA device index.
     pub device: usize,
 }
 
 impl Options {
+    /// Selected preset before numeric overrides.
+    pub fn quality(&self) -> Quality {
+        self.quality.unwrap_or_else(|| self.model.default_quality())
+    }
+
+    /// Effective pass count. By default Large uses three on `High` and `Highest`, one otherwise.
+    pub fn passes(&self) -> u32 {
+        self.passes.unwrap_or_else(|| {
+            if self.model == Model::Large && self.quality() != Quality::Medium {
+                3
+            } else {
+                1
+            }
+        })
+    }
+
+    /// Effective overlap fraction. `Highest` starts at 0.75 and the other presets at 0.5.
+    pub fn overlap(&self) -> f64 {
+        self.overlap.unwrap_or_else(|| {
+            if self.quality() == Quality::Highest {
+                0.75
+            } else {
+                0.5
+            }
+        })
+    }
+
+    /// Resolve the stem list and reject duplicates or stems unavailable for this model.
     pub fn selection(&self) -> Result<&[Stem]> {
         let all = self.model.stems();
         if self.stems.is_empty() {
@@ -105,6 +264,7 @@ impl Options {
     }
 }
 
+/// Synchronous notifications during loading, separation and file output.
 #[derive(Clone, Debug)]
 pub enum Progress {
     Weights {
@@ -116,10 +276,12 @@ pub enum Progress {
     Loading(&'static str),
     Device(String),
     File(PathBuf),
+    /// Completed windows for one file, counting all TTA variants. Starts at zero.
     Chunk {
         done: usize,
         total: usize,
     },
+    /// One-based refinement step for a Large network in the current window.
     Pass {
         stem: Stem,
         step: usize,
@@ -130,29 +292,38 @@ pub enum Progress {
 /// Return an error to stop at the next progress notification.
 pub type Report<'a> = dyn FnMut(Progress) -> Result<()> + 'a;
 
+/// Loaded CUDA model and settings. Reuse this instance for inputs with the same options.
 pub struct Separator {
     gpu: gpu::Gpu,
     stems: Vec<Stem>,
     model: Model,
-    quality: Quality,
+    inference: Inference,
 }
 
 impl Separator {
+    /// Validate the settings and load the weights needed for the selected stems.
     pub fn new(options: &Options, report: &mut Report<'_>) -> Result<Self> {
         let stems = options.selection()?.to_vec();
-        let gpu = gpu::Gpu::new(options, &stems, report)?;
         let model = options.model;
+        let inference = Inference::new(model, options.passes(), options.overlap(), options.tta)?;
+        let gpu = gpu::Gpu::new(options, &stems, report)?;
         Ok(Self {
             gpu,
             stems,
             model,
-            quality: options.quality.unwrap_or_else(|| model.default_quality()),
+            inference,
         })
     }
+    /// Output order resolved when the model was loaded.
     pub fn stems(&self) -> &[Stem] {
         &self.stems
     }
 
+    /// Separate nonempty, finite stereo PCM sampled at `sample_rate` Hz.
+    ///
+    /// Each returned track has the input frame count and sample rate. To supply
+    /// mono audio, duplicate each sample into both channels. Returning an error
+    /// from `report` cancels the call.
     pub fn separate(
         &mut self,
         input: &[Frame],
@@ -192,6 +363,57 @@ impl Separator {
             "Expected non-empty PCM with a positive sample rate"
         );
         ensure!(finite(input), "Non-finite PCM input");
+        let tta = self.inference.tta;
+        let views = tta.count();
+        if views == 1 {
+            return self.infer_once(input, sample_rate, report, write);
+        }
+
+        let mut sums = vec![vec![[0.; 2]; input.len()]; self.stems.len()];
+        let mut transformed = Vec::with_capacity(input.len());
+        for (index, view) in tta.views().enumerate() {
+            let pcm = if view == View::Original {
+                input
+            } else {
+                transformed.clear();
+                transformed.extend(input.iter().map(|&s| view.apply(s)));
+                &transformed
+            };
+            let mut progress = |event| match event {
+                Progress::Chunk { done: 0, .. } if index != 0 => Ok(()),
+                Progress::Chunk { done, total } => report(Progress::Chunk {
+                    done: index * total + done,
+                    total: views * total,
+                }),
+                event => report(event),
+            };
+            self.infer_once(pcm, sample_rate, &mut progress, |i, span, track| {
+                let samples = &track[..span.len()];
+                for (sum, &sample) in sums[i][span].iter_mut().zip(samples) {
+                    let [l, r] = view.apply(sample);
+                    sum[0] += l;
+                    sum[1] += r;
+                }
+                Ok(())
+            })?;
+        }
+        for (i, track) in sums.iter_mut().enumerate() {
+            for x in track.as_flattened_mut() {
+                *x /= views as f32;
+            }
+            ensure!(finite(track), "Non-finite model output");
+            write(i, 0..input.len(), track)?;
+        }
+        Ok(())
+    }
+
+    fn infer_once(
+        &self,
+        input: &[Frame],
+        sample_rate: u32,
+        report: &mut Report<'_>,
+        mut write: impl FnMut(usize, std::ops::Range<usize>, &mut Track) -> Result<()>,
+    ) -> Result<()> {
         let rate = sample_rate as usize;
         let native = rate == RATE;
         let (mut converted, input_fir) = if native {
@@ -201,12 +423,8 @@ impl Separator {
         };
         let frames = if native { input.len() } else { converted.len() };
         let extend = self.model != Model::Dereverb;
-        let passes = if self.model == Model::Large && self.quality != Quality::Medium {
-            3
-        } else {
-            1
-        };
-        let (padding, starts) = windows(frames, extend, self.quality);
+        let hop = self.inference.hop;
+        let (padding, starts) = windows(frames, extend, hop);
         let output_fir = self.gpu.output_fir(frames, rate)?;
         // Dereverb emits a complete last window. Other models emit at
         // most one hop, even when the last window contains reflection.
@@ -343,9 +561,14 @@ impl Separator {
                 fir.prefetch(input, ready, &mut converted[ready..end]);
             }
             let dest = emit(&mut estimates.tracks, read, false)?;
-            read = self
-                .gpu
-                .run(encoded, window, passes, &mut estimates, dest, report)?;
+            read = self.gpu.run(
+                encoded,
+                window,
+                self.inference,
+                &mut estimates,
+                dest,
+                report,
+            )?;
             report(Progress::Chunk {
                 done: i + 1,
                 total: starts.len(),
@@ -355,6 +578,8 @@ impl Separator {
         Ok(())
     }
 
+    /// Write each selected stem directly to `dir` as a stereo float32 WAV.
+    /// An existing output file causes an error.
     pub fn process_file(&mut self, path: &Path, dir: &Path, report: &mut Report<'_>) -> Result<()> {
         check_output(dir, &self.stems)?;
         self.process_pcm(audio::decode(path)?, dir, report)
@@ -408,8 +633,10 @@ fn check_output(dir: &Path, stems: &[Stem]) -> Result<()> {
     Ok(())
 }
 
-fn windows(n: usize, extend: bool, quality: Quality) -> (usize, Vec<usize>) {
-    let hop = WINDOW / if quality == Quality::Highest { 4 } else { 2 };
+fn windows(n: usize, extend: bool, hop: usize) -> (usize, Vec<usize>) {
+    if hop == WINDOW {
+        return (0, (0..n).step_by(hop).collect());
+    }
     let margin = WINDOW - hop;
     if extend {
         let pad = if n > 2 * margin { margin } else { 0 };
@@ -514,6 +741,11 @@ fn residual(input: &[Frame], tracks: &Output) -> Result<Track> {
     Ok(result)
 }
 
+/// Process files in input order with one model load and a subfolder per input.
+///
+/// The folder name is the input file name without its extension. Duplicate
+/// destination folders and existing target WAVs are rejected before loading
+/// the model. Completed outputs remain on disk if a later input fails.
 pub fn process(
     options: &Options,
     inputs: &[PathBuf],
@@ -593,18 +825,72 @@ mod tests {
     }
 
     #[test]
+    fn custom_quality_and_tta() -> Result<()> {
+        let mut opts = Options::default();
+        assert_eq!(
+            (opts.passes(), opts.overlap(), opts.tta.count()),
+            (3, 0.75, 1)
+        );
+        opts.quality = Some(Quality::Medium);
+        assert_eq!((opts.passes(), opts.overlap()), (1, 0.5));
+        opts.passes = Some(5);
+        opts.overlap = Some(0.99);
+        opts.tta = Tta {
+            swap: true,
+            polarity: true,
+        };
+        assert_eq!(opts.tta.count(), 3);
+        for view in opts.tta.views() {
+            let frame = [0.125, -0.75];
+            assert_eq!(view.apply(view.apply(frame)), frame);
+        }
+        let config = Inference::new(opts.model, opts.passes(), opts.overlap(), opts.tta)?;
+        assert_eq!(
+            (config.passes, config.hop, config.fade()),
+            (5, WINDOW / 100, WINDOW / 10)
+        );
+        for overlap in [-0.01, 0.991, f64::NAN, f64::INFINITY] {
+            assert!(Inference::new(Model::Large, 1, overlap, opts.tta).is_err());
+        }
+        for (model, passes) in [(Model::Small, 2), (Model::Dereverb, 2), (Model::Large, 0)] {
+            assert!(Inference::new(model, passes, 0.5, opts.tta).is_err());
+        }
+        for (margin, fade) in [
+            (0, 0),
+            (1, 0),
+            (2, 2),
+            (200, 200),
+            (WINDOW / 4, WINDOW / 10),
+        ] {
+            let config = Inference::new(Model::Large, 1, margin as f64 / WINDOW as f64, opts.tta)?;
+            assert_eq!((config.hop, config.fade()), (WINDOW - margin, fade));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn last_window_and_reflection_boundary() {
         let half = WINDOW / 2;
-        assert_eq!(windows(WINDOW, true, Quality::Medium), (0, vec![0, half]));
+        assert_eq!(windows(WINDOW, true, half), (0, vec![0, half]));
         assert_eq!(
-            windows(WINDOW + 1, true, Quality::High),
+            windows(WINDOW + 1, true, half),
             (half, vec![0, half, WINDOW, WINDOW + half])
         );
-        assert_eq!(
-            windows(WINDOW + 1, false, Quality::Highest),
-            (0, vec![0, 1])
-        );
-        assert_eq!(windows(1, false, Quality::Medium), (0, vec![0]));
+        assert_eq!(windows(WINDOW + 1, false, WINDOW / 4), (0, vec![0, 1]));
+        assert_eq!(windows(1, false, half), (0, vec![0]));
+        for extend in [false, true] {
+            assert_eq!(windows(WINDOW + 1, extend, WINDOW), (0, vec![0, WINDOW]));
+            let n = 3 * WINDOW + 17;
+            let (pad, starts) = windows(n, extend, WINDOW / 100);
+            let mut end = 0;
+            for (i, &start) in starts.iter().enumerate() {
+                let w = Window::new(start, starts.get(i + 1).copied(), n, pad);
+                assert_eq!(w.dst.start, end);
+                assert!(w.dst.len() <= w.src.len() && w.src.end <= w.valid);
+                end = w.dst.end;
+            }
+            assert_eq!(end, n);
+        }
     }
 
     #[test]
@@ -620,9 +906,16 @@ mod tests {
             3 * WINDOW / 2 + 1,
             2 * WINDOW + 37,
         ] {
-            for q in [Quality::Medium, Quality::Highest] {
+            for hop in [
+                WINDOW,
+                WINDOW - 1,
+                WINDOW - 2,
+                WINDOW - 1723,
+                WINDOW / 2,
+                WINDOW / 4,
+            ] {
                 for extend in [true, false] {
-                    let (p, starts) = windows(n, extend, q);
+                    let (p, starts) = windows(n, extend, hop);
                     let mut done = 0;
                     let mut ring = vec![0u32; WINDOW];
                     for (i, &s) in starts.iter().enumerate() {
@@ -633,7 +926,8 @@ mod tests {
                         );
                         for (j, t) in w.src.enumerate() {
                             let weight = &mut ring[(done + j) % WINDOW];
-                            if (w.first || t > 0) && (w.last || t + 1 < w.valid) {
+                            if WINDOW - hop < 2 || (w.first || t > 0) && (w.last || t + 1 < WINDOW)
+                            {
                                 *weight += 1;
                             }
                             if j < w.dst.len() {

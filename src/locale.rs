@@ -5,6 +5,14 @@ pub enum Language {
     Russian,
 }
 
+pub fn overlap(s: &str) -> Result<f64, String> {
+    s.replace(',', ".")
+        .parse::<f64>()
+        .ok()
+        .filter(|v| (0.0..=0.99).contains(v))
+        .ok_or_else(|| "Expected an overlap between 0 and 0.99".into())
+}
+
 impl Language {
     pub fn detect() -> Self {
         std::env::var("STEM_FISSION_LANG")
@@ -44,6 +52,11 @@ impl Language {
                 "Duplicate output folder ",
                 "Two inputs have the same output folder",
                 "Два файла сохраняются в одну папку",
+            ),
+            (
+                "Only v1-Large supports multiple refinement passes",
+                "Only v1-Large supports multiple refinement passes",
+                "Несколько проходов поддерживает только v1-Large",
             ),
             ("File not found: ", "File not found", "Файл не найден"),
             (
