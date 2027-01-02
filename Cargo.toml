@@ -1,6 +1,6 @@
 [package]
 name = "stem-fission"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 license = "MIT"
 description = "Native Rust and CUDA inference for Meta Stem Fission"
